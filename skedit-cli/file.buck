@@ -1,6 +1,0 @@
-cc_library(
-    name = "mylib",
-)
-rust_library(
-    name = "greeting",
-)
