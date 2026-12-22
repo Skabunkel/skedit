@@ -1,0 +1,6 @@
+cxx_library(
+    name = "{{name}}",
+    srcs = ["src/{{ident}}.cpp"],
+    raw_headers = ["include/{{name}}/{{ident}}.hpp"],
+    public_include_directories = ["include"],
+)

@@ -1,0 +1,5 @@
+rust_binary(
+    name = "{{name}}",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+)

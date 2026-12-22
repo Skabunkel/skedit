@@ -1,16 +1,24 @@
-[package]
-name = "skedit"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-ske = { path = "crates/ske" }
-
 [workspace]
-resolver="3"
-members = ["crates/ske", "crates/skyde","skedit-cli"]
+resolver = "3"
+members = ["crates/core", "crates/cli", "crates/skedit"]
 
-# Debug builds: keep our crates fast to compile, but optimize deps —
-# syntect/cosmic-text/wgpu are unusably slow at opt-level 0.
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license-file = "LICENSE.Unseen"
+
+[workspace.dependencies]
+skedit-core = { path = "crates/core" }
+
+# egui is unusably slow at opt-level 0. Our own crates stay quick to compile.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The text buffer scans a lot of bytes. This also makes its tests take seconds
+# instead of minutes.
+[profile.dev.package.skedit-core]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

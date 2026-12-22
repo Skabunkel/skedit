@@ -1,0 +1,4 @@
+cxx_binary(
+    name = "{{name}}",
+    srcs = ["src/main.c"],
+)

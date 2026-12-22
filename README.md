@@ -23,3 +23,29 @@ Templates are stored in a template folder... so bad, i feel like the should be a
 
 There is no file explorer, previouse project, and no project creation dialog or templates.
 The list of features is like 900 points long. But the idea exists, and i can show people it and say "I like this, this, this. Not this. This is bad. Oh god dont get me started on that. This is fine. This is good.",
+
+## Using it
+
+```bash
+cargo install --path crates/skedit    # the editor: skedit
+cargo install --path crates/cli       # the command line: ske
+```
+
+You need [Buck2](https://buck2.build/docs/getting_started/install/) to build things. For completion and errors, also
+`clangd` for C and C++ and `rust-analyzer` for Rust.
+
+```bash
+ske new hello -t cpp:binary                          # a workspace with a program in apps/hello
+cd hello
+ske project new libs/greet -t cpp:library
+ske dep add hello greet                              # hello can now use greet
+ske file add libs/greet/src/wave.cpp                 # made, and added to the build file
+ske run hello
+skedit .                                             # the same, with a mouse
+```
+
+In the editor, right-click things. Build files are out of sight in the project view, but "Edit build file" is right there.
+`Ctrl+Shift+P` finds every command.
+
+- [Templates](docs/templates.md): teach it another language, share it with others
+- [How it fits together](docs/inside.md)

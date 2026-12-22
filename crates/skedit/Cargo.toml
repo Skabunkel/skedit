@@ -1,0 +1,20 @@
+[package]
+name = "skedit"
+description = "A code editor built around buck2 and bazel projects."
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[features]
+# Screen reader support. Off by default: on Linux it pulls in all of D-Bus.
+accessibility = ["eframe/accesskit"]
+
+[dependencies]
+skedit-core.workspace = true
+eframe = { version = "0.38.1", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }

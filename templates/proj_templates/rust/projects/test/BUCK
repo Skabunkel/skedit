@@ -1,0 +1,6 @@
+rust_test(
+    name = "{{name}}",
+    srcs = ["tests/{{ident}}.rs"],
+    crate_root = "tests/{{ident}}.rs",
+    edition = "2024",
+)

@@ -1,0 +1,6 @@
+cxx_library(
+    name = "{{name}}",
+    srcs = ["src/{{ident}}.c"],
+    raw_headers = ["include/{{name}}/{{ident}}.h"],
+    public_include_directories = ["include"],
+)
