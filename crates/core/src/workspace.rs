@@ -6,8 +6,9 @@
 
 use crate::engine::{self, BuckConfig, Engine};
 use crate::glob;
+use crate::packages;
 use crate::starlark::{BuildFile, Node, NodeKind, Rule as Call};
-use crate::template::{self, Category, Kind, Language, Rule, Template, Templates};
+use crate::template::{self, Category, Kind, Language, Packages, Rule, Template, Templates};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,6 +103,8 @@ pub struct Project {
     /// Path inside its cell; what labels use.
     pub package: String,
     pub build_file: PathBuf,
+    /// Not made by hand: the packages of this template.
+    pub packages: Option<usize>,
     pub targets: Vec<Target>,
     /// Why the build file could not be read.
     pub error: Option<String>,
@@ -131,6 +134,8 @@ pub struct Workspace {
     pub build_files: Vec<String>,
     cells: Vec<(String, String)>,
     ignored: Vec<String>,
+    /// Versions of packages from elsewhere, where known.
+    pub versions: HashMap<Label, String>,
 }
 
 /// A path as build files write it.
@@ -159,6 +164,7 @@ impl Workspace {
             build_files: engine.default_build_files(),
             cells: vec![],
             ignored: vec![],
+            versions: HashMap::new(),
         };
         ws.reload();
         ws
@@ -179,6 +185,41 @@ impl Workspace {
         let found = self.walk(if self.buildable { usize::MAX } else { 5000 });
         self.projects = found.iter().filter_map(|(d, f)| self.read_project(d, f)).collect();
         self.projects.sort_by(|a, b| a.dir.cmp(&b.dir));
+        let known: Vec<_> = self.registries().flat_map(|r| packages::versions(self, r)).collect();
+        self.versions = known.into_iter().collect();
+    }
+
+    /// The places packages can come from here, used or not.
+    pub fn registries(&self) -> impl Iterator<Item = &Packages> {
+        let all = self.templates.all.iter().filter_map(|t| t.packages.as_ref());
+        all.filter(|p| p.engine.is_none_or(|e| e == self.engine))
+    }
+
+    /// Where a target of this kind gets its packages from.
+    pub fn registry(&self, t: &Target) -> Option<&Packages> {
+        let ours = self.template(t)?.packages.as_ref()?;
+        self.registries().find(|r| std::ptr::eq(*r, ours))
+    }
+
+    /// Where the packages in this project came from, if that is what it holds.
+    pub fn packages_in(&self, p: &Project) -> Option<&Packages> {
+        self.templates.all.get(p.packages?)?.packages.as_ref()
+    }
+
+    /// Something only the packages themselves use. There can be hundreds.
+    pub fn is_internal(&self, p: &Project, t: &Target) -> bool {
+        let public = self.engine.public();
+        p.packages.is_some() && !t.visibility.iter().flatten().any(|v| v == public)
+    }
+
+    /// Is this a package from elsewhere?
+    pub fn is_package(&self, l: &Label) -> bool {
+        self.target(l).is_some_and(|(p, _)| p.packages.is_some())
+    }
+
+    /// The targets people care about.
+    pub fn shown(&self) -> impl Iterator<Item = (&Project, &Target)> {
+        self.targets().filter(|(p, t)| !self.is_internal(p, t))
     }
 
     /// Is there anything here skedit knows how to show as projects?
@@ -211,6 +252,10 @@ impl Workspace {
             budget -= 1;
             // The build files in a template are not for building yet.
             if dir.join(template::MANIFEST).is_file() {
+                continue;
+            }
+            // Toolchains are how things are built, not something to work on.
+            if self.engine == Engine::Buck2 && self.cell_dir("toolchains") == Some(rel.as_str()) {
                 continue;
             }
             if let Some(f) = self.build_file_in(&dir) {
@@ -260,6 +305,11 @@ impl Workspace {
         path.strip_prefix(&self.root).map_or_else(|_| path.display().to_string(), slashed)
     }
 
+    /// The folder of a cell, from the root.
+    pub fn cell_dir(&self, name: &str) -> Option<&str> {
+        self.cells.iter().find(|(n, _)| n == name).map(|(_, dir)| dir.as_str())
+    }
+
     pub fn cell_and_package(&self, dir: &str) -> (String, String) {
         let inside = |path: &str| dir == path || dir.starts_with(&format!("{path}/"));
         let best = self
@@ -288,6 +338,10 @@ impl Workspace {
             cell,
             package,
             build_file: build_file.into(),
+            packages: self.templates.all.iter().position(|t| {
+                let here = |p: &Packages| p.dir == dir && p.engine.is_none_or(|e| e == self.engine);
+                t.packages.as_ref().is_some_and(here)
+            }),
             targets: vec![],
             error: None,
         };

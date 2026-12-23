@@ -16,6 +16,15 @@ language(
     lsp_project = "compile_commands",
     lsp_flags = ["-std=c++20", "-Wall"],
     formatter = ["clang-format", "--assume-filename={{file}}"],
+    # The first one that starts is used.
+    debuggers = [
+        [
+            "gdb", "-q", "-iex", "set inferior-tty {{tty}}",
+            # Step over what is in the standard library, not into it.
+            "-iex", "skip -rfu ^std::", "-i", "dap",
+        ],
+        ["lldb-dap"],
+    ],
     line_comment = "//",
     block_comment = ["/*", "*/"],
     strings = ["\""],

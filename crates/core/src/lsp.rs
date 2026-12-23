@@ -4,14 +4,13 @@
 //! except [`Client::start`] for as long as it takes to spawn a process.
 
 use crate::json::{Json, NULL, obj};
+use crate::wire::{self, frame};
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Pos {
@@ -96,11 +95,6 @@ pub struct Client {
     versions: HashMap<PathBuf, i64>,
 }
 
-fn frame(msg: &Json) -> Vec<u8> {
-    let body = msg.to_string();
-    format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
-}
-
 pub fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
     let text = path.to_string_lossy().replace('\\', "/");
@@ -150,75 +144,29 @@ impl Client {
         options: Option<Json>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Client> {
-        let (program, args) = command.split_first().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        let stdout = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-
-        // Writing happens on its own thread: a busy server may stop reading, and
-        // that must not freeze the editor.
-        let (out, outbox) = channel::<Vec<u8>>();
-        thread::spawn(move || {
-            for msg in outbox {
-                if stdin.write_all(&msg).and_then(|()| stdin.flush()).is_err() {
-                    return;
-                }
-            }
-        });
-
-        // Servers log a lot. The last line is what matters when one gives up.
-        let last_words = Arc::new(Mutex::new(String::new()));
-        if let Some(stderr) = child.stderr.take() {
-            let last = last_words.clone();
-            thread::spawn(move || {
-                let mut r = BufReader::new(stderr);
-                let mut line = Vec::new();
-                while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                    let text = String::from_utf8_lossy(&line).trim().to_string();
-                    if let (false, Ok(mut l)) = (text.is_empty(), last.lock()) {
-                        *l = text;
-                    }
-                    line.clear();
-                }
-            });
-        }
-
-        let shared = Arc::new(Shared {
-            pending: Mutex::new(HashMap::from([(0, Ask::Initialize)])),
-            out,
-            utf8: Mutex::new(false),
-            held: Mutex::new(Some(vec![])),
-        });
         let (tx, events) = channel();
+        // Filled in below: the server says nothing before it is asked to start.
+        let shared: Arc<OnceLock<Arc<Shared>>> = Arc::default();
         let theirs = shared.clone();
-        thread::spawn(move || {
-            let mut r = BufReader::new(stdout);
-            let why = loop {
-                match read_message(&mut r) {
-                    Ok(Some(msg)) => {
-                        for e in handle(&theirs, &msg) {
-                            if tx.send(e).is_err() {
-                                return;
-                            }
-                        }
-                        wake();
-                    }
-                    Ok(None) => break "it stopped".to_string(),
-                    Err(e) => break e.to_string(),
-                }
+        let wire = wire::start(command, root, &[], move |msg| {
+            let news = match (msg, theirs.get()) {
+                (Ok(msg), Some(shared)) => handle(shared, &msg),
+                (Ok(_), None) => vec![],
+                (Err(why), _) => vec![Event::Exited(why)],
             };
-            // What it said may still be on its way.
-            thread::sleep(Duration::from_millis(50));
-            let said = last_words.lock().map(|l| l.clone()).unwrap_or_default();
-            let _ = tx.send(Event::Exited(if said.is_empty() { why } else { said }));
+            let ok = news.into_iter().all(|e| tx.send(e).is_ok());
             wake();
+            ok
+        })?;
+        let shared = shared.get_or_init(|| {
+            Arc::new(Shared {
+                pending: Mutex::new(HashMap::from([(0, Ask::Initialize)])),
+                out: wire.out,
+                utf8: Mutex::new(false),
+                held: Mutex::new(Some(vec![])),
+            })
         });
+        let shared = shared.clone();
 
         let folder = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let plain = || obj([("dynamicRegistration", false.into())]);
@@ -265,7 +213,7 @@ impl Client {
             ("params", params),
         ]);
         let _ = shared.out.send(frame(&init));
-        Ok(Client { child, shared, events, next_id: 1, versions: HashMap::new() })
+        Ok(Client { child: wire.child, shared, events, next_id: 1, versions: HashMap::new() })
     }
 
     /// Whether columns count bytes. Otherwise they count UTF-16 units.
@@ -373,34 +321,6 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn read_message(r: &mut impl BufRead) -> io::Result<Option<Json>> {
-    let mut len = None;
-    loop {
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            if len.is_some() {
-                break;
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse::<usize>().ok();
-        }
-    }
-    let len = len.filter(|l| *l < 512 * 1024 * 1024);
-    let len = len.ok_or_else(|| io::Error::other("it sent a bad header"))?;
-    let mut body = vec![0; len];
-    r.read_exact(&mut body)?;
-    let text = String::from_utf8_lossy(&body);
-    Json::parse(&text).map(Some).map_err(io::Error::other)
 }
 
 fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
@@ -551,9 +471,9 @@ mod tests {
     #[test]
     fn messages_are_framed_by_length() {
         let two = [frame(&"å".into()), frame(&obj([("a", true.into())]))].concat();
-        let mut r = BufReader::new(&two[..]);
-        assert_eq!(read_message(&mut r).unwrap(), Some("å".into()));
-        assert_eq!(read_message(&mut r).unwrap(), Some(obj([("a", true.into())])));
-        assert_eq!(read_message(&mut r).unwrap(), None);
+        let mut r = std::io::BufReader::new(&two[..]);
+        assert_eq!(wire::read_message(&mut r).unwrap(), Some("å".into()));
+        assert_eq!(wire::read_message(&mut r).unwrap(), Some(obj([("a", true.into())])));
+        assert_eq!(wire::read_message(&mut r).unwrap(), None);
     }
 }

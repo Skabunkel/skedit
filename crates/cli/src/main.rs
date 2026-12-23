@@ -5,6 +5,7 @@ mod args;
 use args::Args;
 use skedit_core::build::{self, Verb};
 use skedit_core::ops::{self, Plan};
+use skedit_core::packages::{self, Change};
 use skedit_core::template::{self, Kind, Template, Templates};
 use skedit_core::workspace::{Label, Source, Target, Workspace};
 use skedit_core::{builtin, dirs, engine};
@@ -13,6 +14,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::{env, fs};
 
 const HELP: &str = "\
@@ -37,6 +39,12 @@ ske - manage buck2 and bazel projects
   ske dep add <project> <dependency>...
   ske dep rm <project> <dependency>...
   ske dep ls <project> [--all]
+
+  ske package search <text>                    Look on crates.io
+  ske package add <project> <name>[@version]... [-F features]
+                                               Get a crate and let a project use it
+  ske package rm <name>... [--force]
+  ske package ls | update | sync               sync writes the build rules again
 
   ske build|test|run [project]... [-- args]
   ske fmt [path]... [--check]                  Format build files
@@ -128,6 +136,7 @@ fn run(args: Args) -> Res<ExitCode> {
         ["dep", "add", from, to @ ..] if !to.is_empty() => c.deps(from, to, ops::add_dep)?,
         ["dep", "rm", from, to @ ..] if !to.is_empty() => c.deps(from, to, ops::remove_dep)?,
         ["dep", "ls", which] => c.dep_ls(which)?,
+        ["package", rest @ ..] => c.package(rest)?,
         ["fmt", paths @ ..] => return c.fmt(paths),
         ["build", which @ ..] => return c.build(Verb::Build, which),
         ["test", which @ ..] => return c.build(Verb::Test, which),
@@ -270,7 +279,7 @@ impl Ctx {
             if let Some(e) = &p.error {
                 say!("{:<40} broken: {}:{e}", p.dir, ws.relative(&p.build_file));
             }
-            for t in &p.targets {
+            for t in p.targets.iter().filter(|_| p.packages.is_none()) {
                 say!("{:<40} {:<8} {}", t.label.to_string(), t.kind.name(), t.call);
             }
         }
@@ -286,6 +295,15 @@ impl Ctx {
                 p.targets.iter().filter(|t| only.as_ref().is_none_or(|o| *o == t.label)).collect();
             if let (Some(e), None) = (&p.error, &only) {
                 say!("\n{}  (broken)\n  {}:{e}", p.dir, ws.relative(&p.build_file));
+            }
+            if let Some(from) = ws.packages_in(p) {
+                let all: Vec<&Label> =
+                    shown.iter().filter(|t| !ws.is_internal(p, t)).map(|t| &t.label).collect();
+                if !all.is_empty() {
+                    say!("\n{}  from {}", p.dir, from.name);
+                }
+                all.iter().for_each(|l| say!("  {} {}", l.name, packages::version(&ws, l)));
+                continue;
             }
             for t in shown {
                 say!("\n{}  {} [{}]", t.label, t.kind.name(), t.call);
@@ -318,14 +336,15 @@ impl Ctx {
     fn fmt(&self, paths: &[&str]) -> Res<ExitCode> {
         let ws = Workspace::open(&self.cwd, self.templates.clone());
         let mut files = Vec::new();
+        let ours = ws.projects.iter().filter(|p| p.packages.is_none());
+        let ours: Vec<&PathBuf> = ours.map(|p| &p.build_file).collect();
         if paths.is_empty() {
-            files.extend(ws.projects.iter().map(|p| p.build_file.clone()));
+            files.extend(ours.iter().copied().cloned());
         }
         for p in paths {
             let path = self.path(p);
             if path.is_dir() {
-                let inside = ws.projects.iter().map(|p| &p.build_file);
-                files.extend(inside.filter(|f| f.starts_with(&path)).cloned());
+                files.extend(ours.iter().filter(|f| f.starts_with(&path)).copied().cloned());
             } else {
                 files.push(path);
             }
@@ -359,6 +378,88 @@ impl Ctx {
         let status =
             cmd.status().map_err(|e| format!("could not run {}: {e}", ws.engine.name()))?;
         Ok(ExitCode::from(status.code().map_or(1, |c| c.clamp(0, 255) as u8)))
+    }
+
+    fn package(&self, words: &[&str]) -> Res {
+        let mut ws = self.workspace()?;
+        // The project decides where from. Without one, there is mostly one choice.
+        let to = match words {
+            ["add", project, _, ..] => Some(self.label(&ws, project)?),
+            _ => None,
+        };
+        let only = self.args.get("--template").map(|t| {
+            let t = self.templates.get(t).ok_or(format!("no template called \"{t}\""))?;
+            t.packages.clone().ok_or(format!("{} has no packages to offer", t.name))
+        });
+        let from = match (&to, only) {
+            (Some(l), _) => {
+                let (_, t) = ws.target(l).ok_or(format!("no target {l}"))?;
+                ws.registry(t).cloned().ok_or(format!(
+                    "skedit does not know where {l} ({}) could get packages from",
+                    t.call
+                ))?
+            }
+            (_, Some(from)) => from?,
+            _ => {
+                let all: Vec<_> = ws.registries().cloned().collect();
+                match &all[..] {
+                    [one] => one.clone(),
+                    [] => return Err("no template here has packages to offer".into()),
+                    _ => return Err("which kind? Pass -t <template>".into()),
+                }
+            }
+        };
+        let features = self.args.get("--features").unwrap_or_default().replace(' ', "");
+        let changes: Vec<Change> = match words {
+            ["search", text @ ..] if !text.is_empty() => {
+                for f in packages::search(&from, &ws.root, &text.join(" "))? {
+                    say!("{:<28} {:<10} {}", f.name, f.version, f.about);
+                }
+                return Ok(());
+            }
+            [] | ["ls"] => {
+                for l in packages::list(&ws, &from) {
+                    let users: Vec<String> =
+                        ws.dependents(l).iter().map(|t| t.label.to_string()).collect();
+                    say!("{:<28} {:<10} {}", l.name, packages::version(&ws, l), users.join(" "));
+                }
+                return Ok(());
+            }
+            ["add", _, names @ ..] if !names.is_empty() => names
+                .iter()
+                .map(|n| {
+                    let (name, version) = n.split_once('@').unwrap_or((n, ""));
+                    let (name, version) = (name.to_string(), version.to_string());
+                    Change::Add { name, version, features: features.clone(), to: to.clone() }
+                })
+                .collect(),
+            ["rm", names @ ..] if !names.is_empty() => {
+                for n in names {
+                    let users = ws.dependents(&packages::label(&ws, &from, n));
+                    if !users.is_empty() && !self.args.has("--force") {
+                        let users: Vec<_> = users.iter().map(|t| t.label.to_string()).collect();
+                        return Err(format!(
+                            "{n} is still used by {}. Use --force to take it out there too",
+                            users.join(", ")
+                        ));
+                    }
+                }
+                names.iter().map(|n| Change::Remove { name: n.to_string() }).collect()
+            }
+            ["update"] => vec![Change::Update],
+            ["sync"] => vec![Change::Sync],
+            _ => return Err("see ske --help for what packages can do".into()),
+        };
+        for c in changes {
+            if self.args.has("--dry-run") {
+                say!("would: {c:?}");
+                continue;
+            }
+            let mut tell = |l: String| eprintln!("{l}");
+            let done = packages::change(&mut ws, &from, &c, &AtomicBool::new(false), &mut tell)?;
+            say!("{done}");
+        }
+        Ok(())
     }
 
     fn template(&self, words: &[&str]) -> Res {
@@ -435,6 +536,9 @@ fn show(t: &Template) {
     }
     for p in &t.projects {
         say!("  project   {:<14} {}", p.name, p.label);
+    }
+    if let Some(p) = &t.packages {
+        say!("  packages  {:<14} {} in {}/", p.name, p.label, p.dir);
     }
     for l in &t.languages {
         say!("  language  {:<14} {}", l.name, l.exts.join(" "));

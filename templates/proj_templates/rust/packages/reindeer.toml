@@ -1,0 +1,24 @@
+# How reindeer turns Cargo.toml into BUCK. Everything it can do is described in
+# https://github.com/facebookincubator/reindeer/blob/main/docs/MANUAL.md
+
+# buck2 downloads crates when it first builds them. To keep their source in this
+# folder instead, set this to true and run `reindeer vendor`.
+vendor = false
+
+# Give crates their name and version, and let build scripts link to libraries,
+# like cargo does.
+cargo_env = true
+rustc_link_lib = true
+rustc_link_search = true
+
+[buck]
+rust_library = "cargo.rust_library"
+rust_binary = "cargo.rust_binary"
+buildscript_genrule = "buildscript_run"
+generated_file_header = """
+# Written by reindeer. Changes made by hand will be lost.
+"""
+buckfile_imports = """
+load("@prelude//rust:cargo_buildscript.bzl", "buildscript_run")
+load("@prelude//rust:cargo_package.bzl", "cargo")
+"""

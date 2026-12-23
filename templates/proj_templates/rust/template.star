@@ -10,6 +10,7 @@ language(
     exts = ["rs"],
     indent = "    ",
     lsp = ["rust-analyzer"],
+    lsp_install = "rustup component add rust-analyzer",
     # skedit writes rust-project.json from the build files, so rust-analyzer
     # works without a Cargo.toml.
     lsp_project = "rust-project",
@@ -18,6 +19,17 @@ language(
         "checkOnSave": False,
     },
     formatter = ["rustfmt", "--edition", "2024"],
+    # The first one that starts is used.
+    debuggers = [
+        [
+            "rust-gdb", "-q", "-iex", "set inferior-tty {{tty}}",
+            # Step over what is in the standard library, not into it.
+            "-iex", "skip -rfu ^(core|alloc|std)::", "-i", "dap",
+        ],
+        ["lldb-dap"],
+        ["gdb", "-q", "-iex", "set inferior-tty {{tty}}", "-i", "dap"],
+    ],
+    stop_in = ["std::panicking::rust_panic", "rust_panic"],
     line_comment = "//",
     block_comment = ["/*", "*/"],
     nested_comments = True,
@@ -102,4 +114,29 @@ project(
     files = "projects/test",
     suffix = "-test",
     engine = "buck2",
+)
+
+# Crates from crates.io. Cargo keeps the list, reindeer turns it into rules for
+# buck2, and buck2 does the building.
+packages(
+    name = "crates.io",
+    label = "crate",
+    dir = "third-party/rust",
+    manifest = "Cargo.toml",
+    files = "packages",
+    engine = "buck2",
+    search = ["cargo", "search", "--limit", "20", "{{text}}"],
+    add = ["cargo", "add", "{{package}}", "--features={{features}}"],
+    remove = ["cargo", "remove", "{{name}}"],
+    update = ["cargo", "update"],
+    metadata = ["cargo", "metadata", "--format-version=1"],
+    sync = ["reindeer", "--third-party-dir", ".", "buckify"],
+    # reindeer wants to be told what to do with a build script. Run it, like
+    # cargo does.
+    build_scripts = {"fixups/{{name}}/fixups.toml": "buildscript.run = true\n"},
+    install = {
+        "cargo": "https://rustup.rs",
+        # Not the one on crates.io, that is something else.
+        "reindeer": "cargo install --locked --git https://github.com/facebookincubator/reindeer reindeer",
+    },
 )

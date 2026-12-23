@@ -32,7 +32,7 @@ cargo install --path crates/cli       # the command line: ske
 ```
 
 You need [Buck2](https://buck2.build/docs/getting_started/install/) to build things. For completion and errors, also
-`clangd` for C and C++ and `rust-analyzer` for Rust.
+`clangd` for C and C++ and `rust-analyzer` for Rust. To debug: `gdb` 14 or newer, or `lldb-dap`.
 
 ```bash
 ske new hello -t cpp:binary                          # a workspace with a program in apps/hello
@@ -44,8 +44,47 @@ ske run hello
 skedit .                                             # the same, with a mouse
 ```
 
+Crates come from crates.io and are built by buck2. This needs `cargo` and
+[reindeer](https://github.com/facebookincubator/reindeer), which writes the build rules:
+
+```bash
+cargo install --locked --git https://github.com/facebookincubator/reindeer reindeer
+ske package add hello serde -F derive                # in the editor: right-click a project, "Add crate…"
+```
+
 In the editor, right-click things. Build files are out of sight in the project view, but "Edit build file" is right there.
-`Ctrl+Shift+P` finds every command.
+`Ctrl+E` hides the sidebar, `Ctrl+Shift+P` finds every command.
+
+`skedit file.rs:12` opens a file at a line and gives your terminal back. A window that has the folder open already
+takes it. For git: `git config --global core.editor "skedit --wait"`.
+
+### Terminal
+
+`Ctrl+J` shows the panel, `Ctrl+Shift+J` opens a terminal in it. Its tab lists the commands you ran; click one to go
+there. Point at a command to copy it or its output. This works in fish, bash and zsh. It should in
+PowerShell, but nobody has tried yet. `Ctrl`+click opens
+`main.rs:12` in the editor. `shell` in the settings picks another shell.
+
+### Debugging
+
+| | |
+|---|---|
+| `F9`, or click left of the line numbers | Breakpoint. Right-click to give it a condition. |
+| `F5` | Build and debug, or go on |
+| `Ctrl+F5` | Build and run |
+| `Ctrl+Shift+F5` | The same, and keep track of memory |
+| `F10`, `F11`, `Shift+F11` | Step over, into, out |
+| `F6`, `Shift+F5` | Pause, stop |
+
+While the program is stopped, point at a variable to see what is in it.
+
+The toolchains that come with buck2 build without debug info. skedit offers to change that in `toolchains/BUCK`;
+workspaces it makes have it from the start.
+
+### CPU and memory
+
+Everything you run has a Performance tab next to it. With `Ctrl+Shift+F5` it also shows which lines asked for the
+memory that is in use now. That part is for Linux only, and for programs that use the `malloc` of the system.
 
 - [Templates](docs/templates.md): teach it another language, share it with others
 - [How it fits together](docs/inside.md)

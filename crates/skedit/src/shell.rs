@@ -7,7 +7,7 @@ use crate::editor::{self, Look, PopupKey};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets::{self, MenuItem, item, menu_line};
-use crate::{files, graph, output, projects};
+use crate::{debug, files, graph, panel, perf, projects};
 use eframe::egui::{
     self, Align, Align2, Area, CentralPanel, Context, CursorIcon, Frame, Id, Key, Layout, Margin,
     MenuBar, Order, Panel, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke,
@@ -46,6 +46,8 @@ impl App {
                     self.rail(ui, &mut acts);
                 },
             );
+        }
+        if self.folder.is_some() && self.sidebar {
             Panel::left("side")
                 .default_size(290.0)
                 .size_range(180.0..=640.0)
@@ -54,6 +56,7 @@ impl App {
                     View::Projects => projects::show(ui, self, &mut acts),
                     View::Files => files::show(ui, self, &mut acts),
                     View::Build => graph::side(ui, self, &mut acts),
+                    View::Debug => debug::side(ui, self, &mut acts),
                 });
         }
         if self.view == View::Build && self.selected.is_some() {
@@ -66,15 +69,15 @@ impl App {
                     graph::inspector(ui, self, &mut acts);
                 });
         }
-        if self.output.open {
+        if self.panel.open {
             let frame = flat(theme::PANEL);
             Panel::bottom("output")
-                .default_size(230.0)
-                .size_range(90.0..=700.0)
+                .default_size(260.0)
+                .size_range(90.0..=900.0)
                 .resizable(true)
                 .frame(frame)
                 .show(ui, |ui| {
-                    output::show(ui, self, &mut acts);
+                    panel::show(ui, self, &mut acts);
                 });
         }
         CentralPanel::default().frame(flat(theme::WINDOW)).show(ui, |ui| {
@@ -114,7 +117,13 @@ impl App {
         let editing = ctx.memory(|m| m.has_focus(editor_id()));
         // A search box or filter has its own idea of select all and undo.
         let elsewhere = !editing && ctx.egui_wants_keyboard_input();
-        acts.extend(commands::pressed(ctx, elsewhere).into_iter().map(Act::Cmd));
+        let (terminal, debugging) = (self.panel.focused(ctx), self.debugging());
+        acts.extend(
+            commands::pressed(ctx, elsewhere, terminal, debugging).into_iter().map(Act::Cmd),
+        );
+        if terminal {
+            return;
+        }
         if self.find.open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F3)) {
             acts.push(Act::Search(false));
         }
@@ -184,7 +193,7 @@ impl App {
             _ => "skedit".into(),
         };
         // Only when there is room between the menus and the buttons.
-        if bar.width() > 1000.0 {
+        if bar.width() > 1150.0 {
             widgets::text_at(
                 ui,
                 bar.center(),
@@ -197,7 +206,7 @@ impl App {
     }
 
     fn build_buttons(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
-        if self.job.is_some() {
+        if self.busy() {
             if ui.add(egui::Button::new("Stop").min_size(vec2(64.0, 26.0))).clicked() {
                 acts.push(Act::Cmd(Cmd::StopBuild));
             }
@@ -212,13 +221,30 @@ impl App {
         let key = |c| commands::key_text(ui.ctx(), commands::info(c));
         let (run, test) =
             (format!("Run  {}", key(Cmd::RunProject)), format!("Test  {}", key(Cmd::TestProject)));
+        let bug = format!("Debug  {}", key(Cmd::DebugProject));
+        let stop = format!("Stop  {}", key(Cmd::StopBuild));
         if kind == Some(skedit_core::template::Kind::Test) {
             if widgets::icon_button(ui, icons::FLASK, &test).clicked() {
                 acts.push(Act::Cmd(Cmd::TestProject));
             }
-        } else if widgets::icon_button(ui, icons::PLAY, &run).clicked() {
-            acts.push(Act::Cmd(Cmd::RunProject));
+        } else if self.debugging() {
+            // Five of them, in the order they have everywhere.
+            let size = vec2(5.0 * 28.0, 28.0);
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                debug::controls(ui, self, acts);
+            });
+        } else {
+            if widgets::icon_button(ui, icons::BUG, &bug).clicked() {
+                acts.push(Act::Cmd(Cmd::DebugProject));
+            }
+            if widgets::icon_button(ui, icons::PLAY, &run).clicked() {
+                acts.push(Act::Cmd(Cmd::RunProject));
+            }
+            if self.program_runs() && widgets::icon_button(ui, icons::STOP, &stop).clicked() {
+                acts.push(Act::Cmd(Cmd::StopBuild));
+            }
         }
+        perf::button(ui, self, acts);
         if let Some(l) = current {
             ui.add_space(6.0);
             let text = widgets::fit(ui, &l.to_string(), theme::mono(11.5), theme::TEXT3, 260.0);
@@ -247,15 +273,31 @@ impl App {
             | SelectAll | SelectLine | DuplicateLine | MoveLineUp | MoveLineDown | Indent
             | Dedent | GoToLine | GoToDefinition | Complete | NextTab | PrevTab => doc.is_some(),
             SaveAll => self.docs.iter().any(|d| d.buffer.is_dirty()),
-            CloseFolder | QuickOpen | ViewFiles | ViewProjects | ViewBuild | ToggleAllFiles
-            | Refresh => self.folder.is_some(),
+            CloseFolder | QuickOpen | ViewFiles | ViewProjects | ViewBuild | ViewDebug
+            | ToggleSidebar | ToggleAllFiles | Refresh => self.folder.is_some(),
+            AddPackage => self.ws.as_ref().is_some_and(|ws| {
+                let l = self.current_target();
+                l.and_then(|l| ws.registry(ws.target(&l)?.1)).is_some()
+            }),
             AddFile | AddDependency | EditBuildFile | FormatBuildFiles => {
                 self.current_target().is_some()
             }
-            BuildProject | BuildAll | TestProject | TestAll | RunProject => {
-                self.job.is_none() && self.ws.as_ref().is_some_and(|w| w.buildable)
+            DebugProject if self.debugging() => {
+                self.running.debug.as_ref().is_some_and(|d| d.session.stopped())
             }
-            StopBuild => self.job.is_some(),
+            StepOver | StepInto | StepOut => {
+                self.running.debug.as_ref().is_some_and(|d| d.session.stopped())
+            }
+            Pause => self
+                .running
+                .debug
+                .as_ref()
+                .is_some_and(|d| d.session.state == skedit_core::dap::State::Running),
+            ToggleBreakpoint => doc.is_some_and(|d| d.path.is_some()),
+            ShowPerformance => self.running.perf.is_some(),
+            BuildProject | BuildAll | TestProject | TestAll | RunProject | DebugProject
+            | WatchMemory => !self.busy() && self.ws.as_ref().is_some_and(|w| w.buildable),
+            StopBuild => self.busy() || self.program_runs(),
             _ => true,
         }
     }
@@ -283,19 +325,28 @@ impl App {
             let i = commands::info(c);
             format!("{}  {}", i.label, commands::key_text(ui.ctx(), i))
         };
+        let hide =
+            format!("Hide  {}", commands::key_text(ui.ctx(), commands::info(Cmd::ToggleSidebar)));
         let tips = [
             tip(Cmd::ViewProjects),
             tip(Cmd::ViewFiles),
             tip(Cmd::ViewBuild),
-            tip(Cmd::ToggleOutput),
+            tip(Cmd::TogglePanel),
             tip(Cmd::Settings),
+            tip(Cmd::ViewDebug),
         ];
         for (view, icon, cmd, tip) in [
             (View::Projects, icons::KANBAN, Cmd::ViewProjects, &tips[0]),
             (View::Files, icons::FILE, Cmd::ViewFiles, &tips[1]),
             (View::Build, icons::NETWORK, Cmd::ViewBuild, &tips[2]),
+            (View::Debug, icons::BUG, Cmd::ViewDebug, &tips[5]),
         ] {
-            if button(ui, icon, tip, self.view == view) {
+            // The icon of what is showing puts it away, and brings it back.
+            let showing = self.view == view && self.sidebar;
+            let (cmd, tip) = if showing { (Cmd::ToggleSidebar, &hide) } else { (cmd, tip) };
+            // The graph itself stays on screen without its list.
+            let on = showing || (self.view == view && view == View::Build);
+            if button(ui, icon, tip, on) {
                 acts.push(Act::Cmd(cmd));
             }
         }
@@ -304,8 +355,8 @@ impl App {
             if button(ui, icons::SETTINGS, &tips[4], false) {
                 acts.push(Act::Cmd(Cmd::Settings));
             }
-            if button(ui, icons::TERMINAL, &tips[3], self.output.open) {
-                acts.push(Act::Cmd(Cmd::ToggleOutput));
+            if button(ui, icons::TERMINAL, &tips[3], self.panel.open) {
+                acts.push(Act::Cmd(Cmd::TogglePanel));
             }
         });
     }
@@ -325,7 +376,7 @@ impl App {
                 ui.label(text("looking for projects…".into()));
             }
             if let Some(ws) = self.ws.as_ref().filter(|w| w.has_projects()) {
-                let n = ws.targets().count();
+                let n = ws.targets().filter(|(p, _)| p.packages.is_none()).count();
                 ui.label(text(format!("{} · {}", ws.engine.name(), projects::plural(n, "target"))));
             }
             if let Some(d) = self.docs.get(self.active) {
@@ -383,8 +434,21 @@ impl App {
                     ui.label(text(format!("{}{more}", s.name)));
                 } else if let Some(why) = server.and_then(|k| self.servers.failed.get(&k)) {
                     let short: String = why.chars().take(70).collect();
-                    let r = ui.label(text(short).color(theme::AMBER));
-                    r.on_hover_text(format!("{why}\n\nThe editor works without it. View > Read everything again retries"));
+                    let r = ui.add(egui::Label::new(text(short).color(theme::AMBER)).sense(Sense::click()));
+                    let install = lang.as_ref().and_then(|l| l.lsp_install.as_deref());
+                    let how = install.map(|i| format!("\n\nIf it is not installed yet, this does it:\n{i}"));
+                    let tip = format!("{why}{}\n\nEverything else works without it. Click for more", how.unwrap_or_default());
+                    let r = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+                    egui::Popup::menu(&r).show(|ui| {
+                        if item(ui, MenuItem::new(icons::REFRESH, "Try again")) {
+                            acts.push(Act::Cmd(Cmd::Refresh));
+                        }
+                        if let Some(i) = install
+                            && item(ui, MenuItem::new(icons::TERMINAL, &format!("Copy \"{i}\"")))
+                        {
+                            acts.push(Act::Copy(i.to_string()));
+                        }
+                    });
                 }
             });
         });
@@ -667,7 +731,18 @@ impl App {
         // Positions were worked out for older text. Better no marks than wrong ones.
         let problems: Vec<_> =
             if d.sent == Some(d.buffer.revision) { problems.to_vec() } else { vec![] };
+        let breaks = d.path.as_ref().and_then(|p| self.running.breakpoints.get(p));
+        let session = self.running.debug.as_ref().map(|r| &r.session).filter(|s| !s.ended());
+        let breaks = breaks.into_iter().flatten().map(|b| {
+            let placed = d.path.as_ref().and_then(|p| session?.is_placed(p, b.line));
+            (b.clone(), placed != Some(false))
+        });
+        let breaks: Vec<_> = breaks.collect();
+        let here = session.and_then(|s| Some((s.here()?, s.frame == 0)));
+        let here = here.filter(|(f, _)| f.path == d.path).map(|(f, first)| (f.line, first));
         let look = Look {
+            breaks: &breaks,
+            here,
             font_size: self.settings.font_size,
             problems: &problems,
             utf8,
@@ -676,6 +751,7 @@ impl App {
         };
         let path = d.path.clone();
         let selected = d.has_selection();
+        let line = d.buffer.line_of(d.cursor) as u32;
         let out = editor::show(ui, id, d, &look, |ui| {
             let entry = |ui: &mut Ui, c: Cmd, on: bool| {
                 let i = commands::info(c);
@@ -707,6 +783,9 @@ impl App {
             }
             if let Some(p) = &path {
                 menu_line(ui);
+                let b = breaks.iter().map(|b| &b.0).find(|b| b.line == line);
+                debug::breakpoint_items(ui, p, line, b, acts);
+                menu_line(ui);
                 if item(ui, MenuItem::new(icons::KANBAN, "Show in projects")) {
                     acts.push(Act::ShowInProjects(p.clone()));
                 }
@@ -716,6 +795,9 @@ impl App {
             }
         });
 
+        if let (Some(line), Some(p)) = (out.gutter, &path) {
+            acts.push(Act::Breakpoint(p.clone(), line as u32));
+        }
         if let Some(at) = out.jump {
             self.definition_at(at);
         }
@@ -896,11 +978,24 @@ impl App {
             // Asking once is enough, even when there is nothing to ask.
             self.hover.id = self.servers.ask(d, at, |c, p, pos| c.hover(p, pos)).or(Some(-1));
         }
+        let value = self.running.debug.as_mut().filter(|r| r.session.stopped()).and_then(|r| {
+            let e = debug::expression(d, at)?;
+            let v = r.value(&e, "hover")?.ok()?;
+            Some((e, if v.value.is_empty() { v.kind } else { v.value }))
+        });
         let text = self.hover.text.as_deref().unwrap_or("").trim();
-        if here.is_empty() && text.is_empty() {
+        if here.is_empty() && text.is_empty() && value.is_none() {
             return;
         }
         tip(ui.ctx(), pos, |ui| {
+            if let Some((e, v)) = &value {
+                let v: String = v.chars().take(600).collect();
+                let v = RichText::new(format!("{e} = {v}")).font(theme::mono(12.5));
+                ui.add(egui::Label::new(v.color(theme::AMBER)).wrap());
+                if !here.is_empty() || !text.is_empty() {
+                    menu_line(ui);
+                }
+            }
             for h in &here {
                 ui.add(egui::Label::new(RichText::new(*h).color(theme::RED)).wrap());
             }

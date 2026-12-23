@@ -3,7 +3,9 @@
 //! They are copied to the user's config folder on first run, where they can be
 //! read and changed like any other template.
 
-use crate::dirs;
+use crate::workspace::slashed;
+use crate::{dirs, export};
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 macro_rules! bundle {
@@ -32,6 +34,10 @@ const FILES: &[(&str, &str)] = bundle![
     "proj_templates/cpp/projects/test/BUCK",
     "proj_templates/cpp/projects/test/tests/{{ident}}.cpp",
     "proj_templates/cpp/template.star",
+    "proj_templates/rust/packages/.gitignore",
+    "proj_templates/rust/packages/Cargo.toml",
+    "proj_templates/rust/packages/reindeer.toml",
+    "proj_templates/rust/packages/top/main.rs",
     "proj_templates/rust/projects/binary/BUCK",
     "proj_templates/rust/projects/binary/src/main.rs",
     "proj_templates/rust/projects/library/BUCK",
@@ -60,7 +66,65 @@ pub fn install(kind: &str, only: Option<&str>) -> io::Result<Vec<String>> {
             names.push(name.to_string());
         }
     }
+    for name in &names {
+        let dir = dirs::config().join(kind).join(name);
+        fs::write(dir.join(MARK), format!("{:016x}\n", print_of(&dir)))?;
+    }
     Ok(names)
+}
+
+/// Says what a template looked like when we put it there.
+const MARK: &str = ".installed";
+
+/// The Rust template from before there were marks.
+const UNMARKED: &str = "e9b061386ad0de21";
+
+/// A fingerprint of everything in a template.
+fn print_of(dir: &Path) -> u64 {
+    fn go(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { go(&p, out) } else { out.push(p) }
+        }
+    }
+    let mut files = Vec::new();
+    go(dir, &mut files);
+    files.retain(|f| *f != dir.join(MARK));
+    files.sort();
+    let bytes = files.iter().flat_map(|f| {
+        let mut b = slashed(f.strip_prefix(dir).unwrap_or(f)).into_bytes();
+        b.push(0);
+        b.extend(fs::read(f).unwrap_or_default());
+        b
+    });
+    export::hash(bytes)
+}
+
+/// Brings installed templates up to date with this version of skedit. Ones that
+/// were changed since we put them there are left alone.
+pub fn refresh(kind: &str) -> io::Result<()> {
+    let mut names: Vec<&str> = FILES
+        .iter()
+        .filter_map(|(p, _)| p.strip_prefix(kind)?.strip_prefix('/')?.split('/').next())
+        .collect();
+    names.dedup();
+    for name in names {
+        let dir = dirs::config().join(kind).join(name);
+        let ours = |f: &&(&str, &str)| f.0.starts_with(&format!("{kind}/{name}/"));
+        let same = FILES.iter().filter(ours).all(|(path, text)| {
+            fs::read(dirs::config().join(path)).is_ok_and(|b| b == text.as_bytes())
+        });
+        if same || !dir.is_dir() {
+            continue;
+        }
+        let now = format!("{:016x}", print_of(&dir));
+        let mark = fs::read_to_string(dir.join(MARK)).unwrap_or_else(|_| UNMARKED.into());
+        if mark.trim() == now {
+            fs::remove_dir_all(&dir)?;
+            install(kind, Some(name))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2,32 +2,47 @@
 
 mod app;
 mod commands;
+mod debug;
 mod dialogs;
 mod doc;
 mod editor;
 mod files;
 mod graph;
 mod icons;
+mod keys;
 mod lang;
+mod launch;
 mod output;
 mod palette;
+mod panel;
+mod perf;
 mod projects;
 mod shell;
+mod shells;
+mod terminal;
 mod theme;
 mod tree;
 mod widgets;
 
 use app::App;
 use eframe::egui::{Ui, ViewportBuilder, ViewportCommand};
+use launch::Options;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const HELP: &str = "\
 skedit, an editor for buck2 and Bazel workspaces
 
-Usage: skedit [folder or file]
+Usage: skedit [options] [folder or file]...
 
-Without one, it starts with your recent workspaces.
+A file can be new, and can say where to go: main.rs:12 or main.rs:12:5.
+Without anything, it starts with your recent workspaces.
+
+  -w, --wait         Return when the files are closed, for git and others:
+                     git config --global core.editor \"skedit --wait\"
+  -n, --new-window   Even if a window has that folder open already
+  -f, --foreground   Stay attached to this terminal, and print errors here
+
 For the command line version, see `ske --help`.
 ";
 
@@ -51,9 +66,15 @@ impl eframe::App for Window {
 }
 
 fn main() -> ExitCode {
-    let mut open = None;
+    let mut o = Options { args: vec![], wait: false, new: false, foreground: false };
+    // For us alone: see `terminal::hold`.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--hold-terminal") {
+        return terminal::hold(&PathBuf::from(args.next().unwrap_or_default()));
+    }
+    let mut words = true;
     for a in std::env::args_os().skip(1) {
-        match a.to_str() {
+        match a.to_str().filter(|_| words) {
             Some("-h" | "--help") => {
                 print!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -62,17 +83,21 @@ fn main() -> ExitCode {
                 println!("skedit {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
+            Some("-w" | "--wait") => o.wait = true,
+            Some("-n" | "--new-window") => o.new = true,
+            Some("-f" | "--foreground") => o.foreground = true,
+            Some("--") => words = false,
             Some(s) if s.starts_with('-') => {
                 eprintln!("skedit: unknown option {s}\n\n{HELP}");
                 return ExitCode::from(2);
             }
-            _ => open = Some(PathBuf::from(a)),
+            _ => o.args.push(PathBuf::from(a)),
         }
     }
-    if let Some(p) = open.as_ref().filter(|p| !p.exists()) {
-        eprintln!("skedit: {} does not exist", p.display());
-        return ExitCode::from(2);
-    }
+    let files = match launch::launch(&o) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
     let viewport = ViewportBuilder::default()
         .with_title("skedit")
         .with_app_id("skedit")
@@ -83,7 +108,7 @@ fn main() -> ExitCode {
     let run = eframe::run_native(
         "skedit",
         options,
-        Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, open) }))),
+        Box::new(move |cc| Ok(Box::new(Window { app: App::new(&cc.egui_ctx, &files, o.wait) }))),
     );
     match run {
         Ok(()) => ExitCode::SUCCESS,

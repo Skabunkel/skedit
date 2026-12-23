@@ -1,5 +1,6 @@
 //! Running buck2 or bazel, and making sense of what they print.
 
+use crate::engine::Engine;
 use crate::workspace::{Label, Workspace};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -27,6 +28,8 @@ impl Verb {
 #[derive(Debug)]
 pub enum Output {
     Line(String),
+    /// How to run what was built.
+    Program(Vec<String>),
     /// All output has been read. Next, call [`Job::finish`].
     End,
 }
@@ -53,6 +56,41 @@ pub fn command(ws: &Workspace, verb: Verb, targets: &[Label], extra: &[String]) 
     cmd
 }
 
+fn spawn(cmd: &mut Command, program: &str) -> Result<Child, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{program} is not installed, or not on PATH"),
+            _ => format!("could not start {program}: {e}"),
+        }
+    })
+}
+
+/// Takes a line apart the way a shell does. No variables or the like.
+pub fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            // Before anything ordinary it is part of a Windows path.
+            (None | Some('"'), '\\') if next.is_some_and(|n| " '\"\\$`".contains(n)) => {
+                word.get_or_insert_default().extend(chars.next());
+            }
+            (None, c) if c.is_whitespace() => out.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    out
+}
+
 impl Job {
     /// Starts in the background. `wake` is called when there is new output.
     pub fn start(
@@ -64,17 +102,7 @@ impl Job {
         let mut cmd = command(ws, verb, &targets, &[]);
         let shown: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let program = ws.engine.name();
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    format!("{program} is not installed, or not on PATH")
-                }
-                _ => format!("could not start {program}: {e}"),
-            })?;
+        let mut child = spawn(&mut cmd, program)?;
         let (tx, output) = channel();
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let readers = [
@@ -91,6 +119,59 @@ impl Job {
         Ok(Job { verb, targets, command: format!("{program} {}", shown.join(" ")), output, child })
     }
 
+    /// Builds a program and finds out how to run it. The answer comes as
+    /// [`Output::Program`], if all goes well.
+    pub fn program(
+        ws: &Workspace,
+        target: Label,
+        wake: impl Fn() + Send + Clone + 'static,
+    ) -> Result<Job, String> {
+        let name = ws.engine.name();
+        let mut cmd = Command::new(name);
+        cmd.current_dir(&ws.root);
+        let label = target.to_string();
+        let buck = ws.engine == Engine::Buck2;
+        match ws.engine {
+            Engine::Buck2 => cmd.args(["run", "--emit-shell", &label]),
+            Engine::Bazel => cmd.args(["build", "-c", "dbg", &label]),
+        };
+        let shown: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let mut child = spawn(&mut cmd, name)?;
+        let (tx, output) = channel();
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        let (told, answer) = channel();
+        let (out_tx, quiet) = (if buck { told } else { tx.clone() }, || ());
+        let reader = err.map(|e| read_lines(e, tx.clone(), wake.clone()));
+        let answers = out.map(|o| read_lines(o, out_tx, quiet));
+        let root = ws.root.clone();
+        thread::spawn(move || {
+            for r in reader.into_iter().chain(answers) {
+                let _ = r.join();
+            }
+            let command = if buck {
+                let last = answer.try_iter().filter_map(|o| match o {
+                    Output::Line(l) if !l.trim().is_empty() => Some(words(&l)),
+                    _ => None,
+                });
+                last.last()
+            } else {
+                // Bazel only has files, and says which when asked.
+                let args = ["cquery", "-c", "dbg", "--output=files", &label];
+                let out = Command::new(name).args(args).current_dir(&root).output().ok();
+                let out = out.filter(|o| o.status.success());
+                let out = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                out.and_then(|o| Some(vec![root.join(o.lines().next()?).display().to_string()]))
+            };
+            if let Some(c) = command.filter(|c| !c.is_empty()) {
+                let _ = tx.send(Output::Program(c));
+            }
+            let _ = tx.send(Output::End);
+            wake();
+        });
+        let command = format!("{name} {}", shown.join(" "));
+        Ok(Job { verb: Verb::Run, targets: vec![target], command, output, child })
+    }
+
     pub fn finish(mut self) -> bool {
         self.child.wait().is_ok_and(|s| s.success())
     }
@@ -100,7 +181,7 @@ impl Job {
     }
 }
 
-fn read_lines(
+pub(crate) fn read_lines(
     r: impl Read + Send + 'static,
     tx: Sender<Output>,
     wake: impl Fn() + Send + 'static,
@@ -183,6 +264,8 @@ mod tests {
             "Pass 2."
         );
         assert_eq!(plain("[1/2] linking"), "[1/2] linking");
+        let w = words(r#"/a/b --x='it is' "q\"q" c\ d '' C:\e\f"#);
+        assert_eq!(w, ["/a/b", "--x=it is", "q\"q", "c d", "", "C:\\e\\f"]);
         let l = failed_target("Action failed: root//libs/a:a (cxx_compile a.c)").unwrap();
         assert_eq!(l.to_string(), "//libs/a:a");
     }

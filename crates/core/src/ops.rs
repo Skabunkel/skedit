@@ -179,6 +179,11 @@ impl<'a> Draft<'a> {
         let before = file.text().to_string();
         let out = f(&mut file).map_err(fail)?;
         if file.text() != before {
+            let project = self.ws.projects.iter().find(|p| p.build_file == path);
+            if let Some(from) = project.and_then(|p| self.ws.packages_in(p)) {
+                let by = from.sync.first().map_or(from.name.as_str(), String::as_str);
+                return Err(format!("{} is written by {by}, not by hand", self.show(path)));
+            }
             self.plan.writes.insert(path.to_path_buf(), file.text().to_string());
         }
         Ok(out)
@@ -1095,13 +1100,138 @@ const BUCKCONFIG: &str = "\
   execution_platforms = prelude//platforms:default
 ";
 
-const TOOLCHAINS: &str = "\
-load(\"@prelude//toolchains:demo.bzl\", \"system_demo_toolchains\")
+const TOOLCHAINS: &str = r#"load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
+load("@prelude//toolchains:rust.bzl", "system_rust_toolchain")
+load("//demo:others.bzl", "other_demo_toolchains")
 
 # Uses the compilers installed on this machine. Fine to start with. Replace it
 # when builds have to be the same everywhere.
+#
+# The flags add debug info. Without it a debugger knows nothing about lines and
+# variables.
+
+_C_FLAGS = select({
+    "DEFAULT": ["-g"],
+    "prelude//os:windows": ["/Z7"],
+})
+
+system_cxx_toolchain(
+    name = "cxx",
+    c_flags = _C_FLAGS,
+    cxx_flags = _C_FLAGS,
+    link_flags = select({
+        "DEFAULT": [],
+        "prelude//os:windows": ["/DEBUG"],
+    }),
+    visibility = ["PUBLIC"],
+)
+
+system_rust_toolchain(
+    name = "rust",
+    default_edition = "2021",
+    rustc_flags = ["-Cdebuginfo=2"],
+    visibility = ["PUBLIC"],
+)
+
+other_demo_toolchains()
+"#;
+
+const DEMO_TOOLCHAINS: &str = r#"load("@prelude//toolchains:demo.bzl", "system_demo_toolchains")
+
+# Everything buck2 comes with. toolchains/BUCK picks from these.
 system_demo_toolchains()
-";
+"#;
+
+const OTHER_TOOLCHAINS: &str = r#"_NAMES = [
+    "android",
+    "android-hack",
+    "dex",
+    "empty_dex",
+    "erlang-default",
+    "genrule",
+    "go",
+    "go_bootstrap",
+    "haskell",
+    "java",
+    "java_bootstrap",
+    "java_for_android",
+    "java_for_host_test",
+    "java_test",
+    "kotlin",
+    "kotlin_bootstrap",
+    "kotlin_for_android",
+    "ocaml",
+    "prebuilt_jar",
+    "prebuilt_jar_bootstrap",
+    "prebuilt_jar_bootstrap_no_snapshot",
+    "python",
+    "python_bootstrap",
+    "python_wheel",
+    "remote_test_execution",
+    "test",
+    "zip_file",
+]
+
+def other_demo_toolchains():
+    """The toolchains that come with buck2, without the ones for C and Rust."""
+    for name in _NAMES:
+        native.toolchain_alias(
+            name = name,
+            actual = "//demo:" + name,
+            visibility = ["PUBLIC"],
+        )
+"#;
+
+const DEMO_CALL: &str = "system_demo_toolchains()";
+
+fn toolchains_file(ws: &Workspace) -> Option<PathBuf> {
+    if ws.engine != Engine::Buck2 {
+        return None;
+    }
+    let dir = ws.root.join(ws.cell_dir("toolchains")?);
+    ["BUCK", "BUCK.v2"].iter().map(|f| dir.join(f)).find(|p| p.is_file())
+}
+
+/// The toolchains that come with buck2 make programs without debug info, and
+/// have no switch for it.
+pub fn lacks_debug_info(ws: &Workspace) -> bool {
+    let text = toolchains_file(ws).and_then(|p| fs::read_to_string(p).ok());
+    text.is_some_and(|t| t.lines().any(|l| l.trim() == DEMO_CALL))
+}
+
+/// Swaps those for the same ones with debug info.
+pub fn add_debug_info(ws: &Workspace) -> Res<Plan> {
+    let path = toolchains_file(ws).ok_or("there is no toolchains/BUCK here")?;
+    let dir = path.parent().ok_or("there is no toolchains folder here")?.join("demo");
+    let old = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if dir.exists() {
+        return Err(format!("{} exists already", ws.relative(&dir)));
+    }
+    let ours = |l: &str| {
+        // What people wrote themselves stays. What we wrote is said again below.
+        let l = l.trim();
+        l == DEMO_CALL
+            || (l.starts_with("load(") && l.contains("toolchains:demo.bzl"))
+            || l == "# Uses the compilers installed on this machine. Fine to start with. Replace it"
+            || l == "# when builds have to be the same everywhere."
+    };
+    let rest: Vec<&str> = old.lines().filter(|l| !ours(l)).collect();
+    let (loads, rest): (Vec<&str>, Vec<&str>) = rest.iter().partition(|l| l.starts_with("load("));
+    let (loads, rest) = (loads.join("\n"), rest.join("\n"));
+    let mut text = TOOLCHAINS.to_string();
+    if !loads.trim().is_empty() {
+        text = format!("{loads}\n{text}");
+    }
+    if !rest.trim().is_empty() {
+        text = format!("{text}\n{}\n", rest.trim());
+    }
+    let mut plan = Plan::default();
+    plan.writes.insert(path, text);
+    plan.writes.insert(dir.join("BUCK"), DEMO_TOOLCHAINS.into());
+    plan.writes.insert(dir.join("others.bzl"), OTHER_TOOLCHAINS.into());
+    plan.notes.push("Builds have debug info from now on".into());
+    Ok(plan)
+}
 
 /// Where a workspace's first project goes unless told otherwise.
 pub fn first_project(root: &Path) -> String {
@@ -1130,6 +1260,10 @@ pub fn new_workspace(
     put(".buckconfig", BUCKCONFIG);
     put(".buckroot", "");
     put(".gitignore", "/buck-out\n");
+    if !root.join("toolchains/BUCK").exists() {
+        put("toolchains/demo/BUCK", DEMO_TOOLCHAINS);
+        put("toolchains/demo/others.bzl", OTHER_TOOLCHAINS);
+    }
     put("toolchains/BUCK", TOOLCHAINS);
     plan.notes.push(format!("New workspace in {}", root.display()));
     plan.apply()?;

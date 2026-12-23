@@ -24,6 +24,26 @@ out what is on screen, and only the visible part of very long lines. Above
 **Language servers** (`core/src/lsp.rs`) get `compile_commands.json` or
 `rust-project.json`, written by `core/src/export.rs` from the build files.
 
+**Packages** (`core/src/packages.rs`) come from programs a template names. For Rust,
+`cargo add` changes `third-party/rust/Cargo.toml`, `reindeer` turns that into a
+`BUCK` file, and buck2 downloads and builds what is in there. skedit fills the gap
+between those, and puts everything back when one of them fails.
+
+**Debuggers** (`core/src/dap.rs`) speak the Debug Adapter Protocol, which looks a lot
+like that of language servers; `core/src/wire.rs` is what they share. Run and debug
+both start with a build that reports where the program ended up.
+
+**Terminals** (`skedit/src/terminal.rs`) use `alacritty_terminal` to understand what
+programs print. Shells mark where a command starts and ends (OSC 133). fish does
+that by itself; `shells.rs` adds it to the others. A program that is debugged gets a
+terminal of its own: a second `skedit --hold-terminal` keeps that open.
+
+**CPU and memory** (`core/src/monitor.rs`) come from the operating system, twice a
+second. For memory per line, `core/heap/heap.c` is loaded into the program. It writes
+down a sample of the allocations in a file that skedit reads along
+(`core/src/heap.rs`), so the numbers are estimates: good for what is large, and vague
+for what is small. `core/build.rs` compiles it, if there is a C compiler.
+
 The editor's state lives in `App` (`skedit/src/app.rs`). Panels draw it and return
 `Act`s, which run once drawing is done. Every command is one line in
 `commands.rs`; menus, shortcuts and the palette are all made from that.

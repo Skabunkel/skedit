@@ -64,6 +64,8 @@ pub struct Doc {
     /// The buffer revision the language server has.
     pub sent: Option<u64>,
     last_typed: Option<(Instant, u64)>,
+    /// The buffer revision and number of lines breakpoints were last matched to.
+    pub seen: Option<(u64, u64)>,
 }
 
 /// Text ready to draw, with the byte offset of every character.
@@ -115,6 +117,12 @@ impl Doc {
         Doc::new(None, format!("untitled-{n}"), Buffer::from_bytes(vec![]))
     }
 
+    /// A file that does not exist yet. Saving makes it.
+    pub fn unsaved(path: &Path) -> Doc {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Doc::new(Some(path.to_path_buf()), name, Buffer::from_bytes(vec![]))
+    }
+
     pub fn open(path: &Path) -> io::Result<Doc> {
         let at = stamp(path);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -146,6 +154,7 @@ impl Doc {
             conflict: false,
             sent: None,
             last_typed: None,
+            seen: None,
         }
     }
 

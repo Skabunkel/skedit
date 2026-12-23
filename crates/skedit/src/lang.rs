@@ -4,11 +4,12 @@ use crate::doc::Doc;
 use eframe::egui::Context;
 use skedit_core::json::Json;
 use skedit_core::lsp::{Client, Diagnostic, Event};
-use skedit_core::template::{Language, fill};
+use skedit_core::template::{Language, Template, fill};
 use skedit_core::workspace::Workspace;
-use skedit_core::{export, lsp};
-use std::collections::HashMap;
+use skedit_core::{export, lsp, packages};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 pub struct Server {
@@ -27,6 +28,10 @@ pub struct Servers {
     /// Ones that would not start or gave up. Not tried again until asked.
     pub failed: HashMap<String, String>,
     pub problems: HashMap<PathBuf, (bool, Vec<Diagnostic>)>,
+    /// Finding out what packages there are, for servers to know them too.
+    learning: Option<Receiver<bool>>,
+    /// Lists of packages we have asked about.
+    asked: HashSet<String>,
 }
 
 fn key(l: &Language) -> String {
@@ -85,7 +90,40 @@ impl Servers {
         }
     }
 
+    /// Asks about packages that someone else put on the list, like in a fresh
+    /// clone. The server can start without them.
+    fn learn(&mut self, ctx: &Context, ws: &Workspace, lang: &Language) {
+        let owns = |t: &&Template| t.languages.iter().any(|l| l.name == lang.name);
+        let Some(from) = ws.templates.all.iter().find(owns).and_then(|t| t.packages.clone()) else {
+            return;
+        };
+        if self.learning.is_some() {
+            return;
+        }
+        if let Some(what) = packages::unknown(ws, &from)
+            && self.asked.insert(what)
+        {
+            let (tx, rx) = channel();
+            let (ws, ctx) = (ws.clone(), ctx.clone());
+            self.learning = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(packages::learn(&ws, &from).is_ok());
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// True once, when there is news about packages.
+    pub fn learned(&mut self) -> bool {
+        let news = self.learning.as_ref().and_then(|l| l.try_recv().ok());
+        if news.is_some() {
+            self.learning = None;
+        }
+        news == Some(true)
+    }
+
     fn start(&mut self, ctx: &Context, ws: &Workspace, lang: &Language) -> bool {
+        self.learn(ctx, ws, lang);
         let dir = export::dir(ws).display().to_string();
         let vars = [("generated", dir.as_str())];
         // A missing description makes a server less clever, not useless.

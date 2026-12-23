@@ -6,6 +6,7 @@
 use crate::dirs;
 use crate::json::{Json, obj};
 use crate::ops::write_atomic;
+use crate::packages;
 use crate::template::{Kind, Language, ident};
 use crate::workspace::{Target, Workspace, join};
 use std::collections::HashMap;
@@ -13,15 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fs, io};
 
+/// FNV-1a. Only has to be stable and unlikely to collide on one machine.
+pub(crate) fn hash(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf29ce484222325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
 /// Where generated files for a workspace live. Outside the workspace, so they
 /// never end up in anyone's commit.
 pub fn dir(ws: &Workspace) -> PathBuf {
-    // FNV-1a. Only has to be stable and unlikely to collide on one machine.
-    let hash = ws
-        .root
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let hash = hash(ws.root.to_string_lossy().bytes());
     let name = ws.root.file_name().unwrap_or_default().to_string_lossy();
     dirs::generated().join(format!("{name}-{hash:016x}"))
 }
@@ -134,10 +135,22 @@ pub fn rust_project(ws: &Workspace) -> Json {
     };
     let ids: HashMap<String, usize> =
         crates.iter().enumerate().map(|(i, (_, t, _))| (t.label.to_string(), i)).collect();
+    // Ours come first, then everything from crates.io.
+    let (mut others, mut packages) = (Vec::new(), HashMap::new());
+    for from in ws.registries() {
+        let (entries, found) = packages::crates(ws, from, crates.len() + others.len());
+        others.extend(entries);
+        packages.extend(found);
+    }
     let entries = crates.iter().map(|(dir, t, root)| {
         let deps = t.deps.iter().filter_map(|d| {
-            let i = *ids.get(&d.label.to_string())?;
-            Some(obj([("crate", i.into()), ("name", crate_name(crates[i].1).into())]))
+            let label = d.label.to_string();
+            let (i, name) = match (ids.get(&label), packages.get(&label)) {
+                (Some(i), _) => (*i, crate_name(crates[*i].1).into()),
+                (_, Some(i)) => (*i, others[*i - crates.len()].get("display_name").clone()),
+                _ => return None,
+            };
+            Some(obj([("crate", i.into()), ("name", name)]))
         });
         let mut cfg: Vec<Json> =
             attr(t, "features").iter().map(|f| format!("feature=\"{f}\"").into()).collect();
@@ -155,7 +168,8 @@ pub fn rust_project(ws: &Workspace) -> Json {
             ("is_workspace_member", true.into()),
         ])
     });
-    let mut project = vec![("crates".to_string(), Json::Arr(entries.collect()))];
+    let mut project =
+        vec![("crates".to_string(), Json::Arr(entries.chain(others.clone()).collect()))];
     if let Some(root) = sysroot(&ws.root) {
         let src = root.join("lib/rustlib/src/rust/library");
         project.push(("sysroot".into(), root.display().to_string().into()));

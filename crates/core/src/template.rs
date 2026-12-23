@@ -42,6 +42,7 @@ pub struct Template {
     pub categories: Vec<Category>,
     pub rules: Vec<Rule>,
     pub projects: Vec<Project>,
+    pub packages: Option<Packages>,
     /// Things we did not understand. Usually typos.
     pub warnings: Vec<String>,
 }
@@ -54,6 +55,8 @@ pub struct Language {
     pub indent: String,
     /// The language server command.
     pub lsp: Vec<String>,
+    /// How to get it, for people to read. We never run this.
+    pub lsp_install: Option<String>,
     /// Sent as `initializationOptions`. Already JSON.
     pub lsp_options: Option<crate::json::Json>,
     /// Which project description to generate for the server, if any.
@@ -62,6 +65,11 @@ pub struct Language {
     pub lsp_flags: Vec<String>,
     /// Reads code on stdin, writes it formatted to stdout.
     pub formatter: Vec<String>,
+    /// Debug adapters for programs in this language. The first one that starts is
+    /// used. `{{tty}}` is the terminal the program is to run in.
+    pub debuggers: Vec<Vec<String>>,
+    /// Functions a debugger always stops in: where a program goes to die.
+    pub stop_in: Vec<String>,
     pub syntax: Syntax,
 }
 
@@ -98,6 +106,35 @@ pub struct Category {
     /// Initial content for new files, relative to the template.
     pub starter: Option<String>,
     pub module: Option<Module>,
+}
+
+/// Where to get packages other people made, and how to have them built.
+#[derive(Clone, Debug, Default)]
+pub struct Packages {
+    /// The place they come from: `crates.io`.
+    pub name: String,
+    /// What one is called: `crate`.
+    pub label: String,
+    /// The folder, from the root, with the list of packages and their rules.
+    pub dir: String,
+    /// The list, in that folder.
+    pub manifest: String,
+    /// What to start that folder with.
+    pub files: PathBuf,
+    pub engine: Option<Engine>,
+    // Commands. All but `search` run in `dir`.
+    pub search: Vec<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub update: Vec<String>,
+    /// Prints what `cargo metadata` prints.
+    pub metadata: Vec<String>,
+    /// Writes the build file.
+    pub sync: Vec<String>,
+    /// Files to write, unless they exist, for packages with a build script.
+    pub build_scripts: Vec<(String, String)>,
+    /// How to get the programs above, for people to read. We never run this.
+    pub install: Vec<(String, String)>,
 }
 
 /// How a file is made known to its neighbours, for languages where being listed
@@ -228,6 +265,16 @@ impl Args {
         strings(&v).map_or_else(|| self.wrong(key, "a list of strings"), Ok)
     }
 
+    fn commands(&mut self, key: &str) -> Res<Vec<Vec<String>>> {
+        let all = match self.take(key) {
+            None => return Ok(vec![]),
+            Some(Value::List(all)) => all.iter().map(strings).collect::<Option<Vec<_>>>(),
+            Some(_) => None,
+        };
+        let all = all.filter(|all| all.iter().all(|c| !c.is_empty()));
+        all.map_or_else(|| self.wrong(key, "a list of commands, each a list of strings"), Ok)
+    }
+
     fn pairs(&mut self, key: &str) -> Res<Vec<(String, String)>> {
         match self.take(key) {
             Some(Value::Dict(d)) => {
@@ -356,6 +403,13 @@ impl Template {
                 t.warnings.push(format!("project \"{}\": no folder `{}`", p.name, p.files));
             }
         }
+        if let Some(p) = &mut t.packages {
+            p.files = dir.join(&p.files);
+            if !p.files.join(&p.manifest).is_file() {
+                let w = format!("packages: no `{}` in {}", p.manifest, p.files.display());
+                t.warnings.push(w);
+            }
+        }
         for c in &t.categories {
             if let Some(s) = c.starter.as_ref().filter(|s| !dir.join(s).is_file()) {
                 t.warnings.push(format!("category \"{}\": no file `{s}`", c.name));
@@ -414,6 +468,25 @@ impl Template {
                         name,
                     });
                 }
+                "packages" => {
+                    let name = a.need("name")?;
+                    t.packages = Some(Packages {
+                        label: a.str("label")?.unwrap_or_else(|| "package".into()),
+                        dir: a.need("dir")?.trim_matches('/').to_string(),
+                        manifest: a.need("manifest")?,
+                        files: a.need("files")?.into(),
+                        engine: a.engine()?,
+                        search: a.strs("search")?,
+                        add: a.strs("add")?,
+                        remove: a.strs("remove")?,
+                        update: a.strs("update")?,
+                        metadata: a.strs("metadata")?,
+                        sync: a.strs("sync")?,
+                        build_scripts: a.pairs("build_scripts")?,
+                        install: a.pairs("install")?,
+                        name,
+                    });
+                }
                 other => {
                     t.warnings.push(format!("line {}: `{other}()` is unknown, skipped", a.line));
                     continue;
@@ -445,7 +518,10 @@ impl Template {
     /// Every command this template would have skedit run.
     pub fn commands(&self) -> Vec<String> {
         let cmds = self.languages.iter().flat_map(|l| [&l.lsp, &l.formatter]);
-        cmds.filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
+        let more = self.packages.iter();
+        let more =
+            more.flat_map(|p| [&p.search, &p.add, &p.remove, &p.update, &p.metadata, &p.sync]);
+        cmds.chain(more).filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
     }
 }
 
@@ -474,10 +550,13 @@ fn language(a: &mut Args) -> Res<Language> {
         filenames: a.strs("filenames")?,
         indent: a.str("indent")?.unwrap_or_else(|| "    ".into()),
         lsp: a.strs("lsp")?,
+        lsp_install: a.str("lsp_install")?.filter(|s| !s.is_empty()),
         lsp_options: a.take("lsp_options").map(|v| v.json()),
         lsp_project: a.str("lsp_project")?,
         lsp_flags: a.strs("lsp_flags")?,
         formatter: a.strs("formatter")?,
+        debuggers: a.commands("debuggers")?,
+        stop_in: a.strs("stop_in")?,
         syntax: Syntax {
             line_comment: a.text("line_comment")?,
             block_comment: match &block[..] {
@@ -571,9 +650,12 @@ impl Templates {
             ("proj_templates", dirs::project_templates()),
             ("lang_templates", dirs::language_templates()),
         ] {
-            if !dir.exists()
-                && let Err(e) = builtin::install(kind, None)
-            {
+            let ready = if dir.exists() {
+                builtin::refresh(kind)
+            } else {
+                builtin::install(kind, None).map(|_| ())
+            };
+            if let Err(e) = ready {
                 out.errors.push(format!("{}: {e}", dir.display()));
             }
             out.load_dir(&dir);
@@ -774,6 +856,8 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
 pub struct Settings {
     pub ui_font: Option<String>,
     pub code_font: Option<String>,
+    /// The program terminals start, with arguments. Empty is the usual one.
+    pub shell: Vec<String>,
     pub font_size: f32,
     pub zoom: f32,
     /// Above this many megabytes, a file is shown without highlighting.
@@ -789,6 +873,7 @@ impl Default for Settings {
         Settings {
             ui_font: None,
             code_font: None,
+            shell: vec![],
             font_size: 14.0,
             zoom: 1.0,
             plain_above_mb: 4.0,
@@ -811,6 +896,8 @@ settings(
     plain_above_mb = 4,
     language_servers = True,
     format_on_save = False,
+    # What terminals start, like [\"zsh\"]. Empty is your usual shell.
+    shell = [],
 )
 ";
 
@@ -837,6 +924,7 @@ impl Settings {
             }
             self.ui_font = a.str("ui_font")?;
             self.code_font = a.str("code_font")?;
+            self.shell = a.strs("shell")?;
             self.font_size = a.num("font_size")?.unwrap_or(14.0).clamp(6.0, 60.0) as f32;
             self.zoom = a.num("zoom")?.unwrap_or(1.0).clamp(0.5, 4.0) as f32;
             self.plain_above_mb = a.num("plain_above_mb")?.unwrap_or(4.0).clamp(0.0, 64.0);

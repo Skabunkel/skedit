@@ -1,6 +1,7 @@
 //! Every window that asks something.
 
 use crate::app::{Act, App};
+use crate::debug::How;
 use crate::icons::{self, Icon};
 use crate::palette::fuzzy;
 use crate::projects::kind_icon;
@@ -12,30 +13,86 @@ use eframe::egui::{
     pos2, vec2,
 };
 use skedit_core::ops::{self, Plan};
+use skedit_core::packages::{self, Change, Found};
 use skedit_core::recent::{self, Recent};
-use skedit_core::template::{self, Kind, Template};
+use skedit_core::template::{self, Kind, Packages, Template};
 use skedit_core::workspace::{Label, Workspace, has_ext, join};
 use skedit_core::{dirs, engine::Engine};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub enum Dialog {
     NewFile(NewFile),
-    PlainFile { dir: PathBuf, folder: bool, name: String, error: String },
-    Include { to: Label, files: Vec<(String, bool)>, filter: String },
+    PlainFile {
+        dir: PathBuf,
+        folder: bool,
+        name: String,
+        error: String,
+    },
+    Include {
+        to: Label,
+        files: Vec<(String, bool)>,
+        filter: String,
+    },
     NewProject(NewProject),
     NewWorkspace(NewWorkspace),
     OpenFolder(Browser),
-    Recent { all: Vec<Recent>, filter: String, selected: usize },
-    AddTemplate(AddTemplate),
-    AddDep { from: Label, picked: Vec<Label>, filter: String },
-    Rename { what: What, name: String, preview: Preview },
-    Remove { what: What, files: bool, force: bool, preview: Preview },
-    SaveAs { tab: usize, path: String, error: String },
-    Unsaved { tabs: Vec<usize>, quit: bool },
-    Conflict { path: PathBuf },
+    Recent {
+        all: Vec<Recent>,
+        filter: String,
+        selected: usize,
+    },
+    AddTemplate(Box<AddTemplate>),
+    AddDep {
+        from: Label,
+        picked: Vec<Label>,
+        filter: String,
+    },
+    AddPackage(Box<AddPackage>),
+    RemovePackage {
+        from: Box<Packages>,
+        it: Label,
+    },
+    /// Closing a terminal in which something is still running.
+    EndProgram {
+        id: u64,
+        name: String,
+    },
+    /// Builds have no debug info. Shall they?
+    DebugInfo {
+        how: How,
+        label: Label,
+    },
+    Condition {
+        path: PathBuf,
+        line: u32,
+        condition: String,
+    },
+    Rename {
+        what: What,
+        name: String,
+        preview: Preview,
+    },
+    Remove {
+        what: What,
+        files: bool,
+        force: bool,
+        preview: Preview,
+    },
+    SaveAs {
+        tab: usize,
+        path: String,
+        error: String,
+    },
+    Unsaved {
+        tabs: Vec<usize>,
+        quit: bool,
+    },
+    Conflict {
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -300,6 +357,23 @@ pub struct AddTemplate {
     sure: Option<PathBuf>,
 }
 
+pub struct AddPackage {
+    from: Packages,
+    to: Option<Label>,
+    text: String,
+    changed: Instant,
+    /// What was searched for last, and what came back.
+    asked: String,
+    working: Option<Receiver<Result<Vec<Found>, String>>>,
+    found: Vec<Found>,
+    error: String,
+    picked: Option<String>,
+    version: String,
+    features: String,
+    /// A program that is not there, and how to get it.
+    missing: Option<(String, String)>,
+}
+
 impl Browser {
     fn new(dir: &Path) -> Browser {
         let mut b =
@@ -492,18 +566,36 @@ impl Dialog {
     }
 
     pub fn add_template() -> Dialog {
-        Dialog::AddTemplate(AddTemplate {
+        Dialog::AddTemplate(Box::new(AddTemplate {
             source: String::new(),
             working: None,
             added: None,
             error: String::new(),
             note: String::new(),
             sure: None,
-        })
+        }))
     }
 
     pub fn add_dep(from: Label) -> Dialog {
         Dialog::AddDep { from, picked: vec![], filter: String::new() }
+    }
+
+    pub fn add_package(from: Packages, to: Option<Label>) -> Dialog {
+        let own = |(a, b): (&str, &str)| (a.to_string(), b.to_string());
+        Dialog::AddPackage(Box::new(AddPackage {
+            missing: packages::missing(&from).map(own),
+            from,
+            to,
+            text: String::new(),
+            changed: Instant::now(),
+            asked: String::new(),
+            working: None,
+            found: vec![],
+            error: String::new(),
+            picked: None,
+            version: String::new(),
+            features: String::new(),
+        }))
     }
 
     pub fn rename(app: &App, path: PathBuf) -> Dialog {
@@ -571,6 +663,12 @@ impl Dialog {
             Dialog::AddDep { from, .. } => {
                 ("Add dependency".into(), format!("What does {from} need?"))
             }
+            Dialog::AddPackage(a) => {
+                (format!("Add {}", a.from.label), format!("From {}, built with yours", a.from.name))
+            }
+            Dialog::RemovePackage { from, it } => {
+                (format!("Remove {}", from.label), format!("{}, from {}", it.name, from.name))
+            }
             Dialog::Rename { what: What::Path(_), .. } => {
                 s("Rename or move", "Build files are updated to match")
             }
@@ -578,6 +676,9 @@ impl Dialog {
             Dialog::Remove { what: What::Path(p), .. } => ("Delete".into(), dirs::shorten(p)),
             Dialog::Remove { what: What::Target(l), .. } => ("Remove target".into(), l.to_string()),
             Dialog::SaveAs { .. } => s("Save as", ""),
+            Dialog::EndProgram { .. } => s("Still running", ""),
+            Dialog::DebugInfo { .. } => s("Builds have no debug info", ""),
+            Dialog::Condition { line, .. } => ("Breakpoint".into(), format!("line {}", *line + 1)),
             Dialog::Unsaved { .. } => s("Unsaved changes", ""),
             Dialog::Conflict { path } => ("Changed on disk".into(), dirs::shorten(path)),
         }
@@ -791,6 +892,25 @@ impl Dialog {
                 }
                 !cancel
             }
+            Dialog::AddPackage(a) => a.ui(ui, app, acts),
+            Dialog::RemovePackage { from, it } => {
+                let users = app.ws.as_ref().map(|ws| ws.dependents(it)).unwrap_or_default();
+                if users.is_empty() {
+                    ui.label("Nothing uses it.");
+                } else {
+                    ui.label("It is taken out of these too:");
+                    for t in users {
+                        ui.label(RichText::new(t.label.to_string()).font(theme::mono(12.0)));
+                    }
+                }
+                let (go, cancel) = buttons(ui, "Remove", !app.busy());
+                if go {
+                    let what = Change::Remove { name: it.name.clone() };
+                    acts.push(Act::Packages(from.clone(), what));
+                    return false;
+                }
+                !cancel
+            }
             Dialog::Rename { what, name, preview } => {
                 let what = &*what;
                 let r = field(ui, "name", name, "", true);
@@ -881,6 +1001,56 @@ impl Dialog {
                 }
                 !cancel
             }
+            Dialog::DebugInfo { how, label } => {
+                let text = "The toolchains that come with buck2 leave it out, so nobody can tell \
+                            which line a program is at. toolchains/BUCK can add it. After that, \
+                            everything is built again once.";
+                ui.add(Text::new(text).wrap());
+                ui.add_space(10.0);
+                let (mut go, mut without) = (false, false);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    go = widgets::primary(ui, None, "Add debug info", true).clicked();
+                    let b = Button::new("Go on without").min_size(vec2(76.0, 30.0));
+                    without = ui.add(b).clicked();
+                });
+                go |= !without && ui.input(|i| i.key_pressed(Key::Enter));
+                if go {
+                    match app.run(ops::add_debug_info) {
+                        Ok(()) => acts.push(Act::Launch(*how, label.clone())),
+                        Err(e) => app.fail(e),
+                    }
+                }
+                if without {
+                    app.running.without_info = true;
+                    acts.push(Act::Launch(*how, label.clone()));
+                }
+                !go && !without
+            }
+            Dialog::Condition { path, line, condition } => {
+                ui.label("Stop here only when this is true:");
+                ui.add_space(4.0);
+                let edit = TextEdit::singleline(condition)
+                    .font(theme::mono(13.0))
+                    .hint_text("count > 10")
+                    .desired_width(f32::INFINITY);
+                let r = ui.add(edit.margin(Margin::symmetric(8, 6)));
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let (go, cancel) = buttons(ui, "Save", true);
+                if go {
+                    app.set_condition(path, *line, condition);
+                }
+                !go && !cancel
+            }
+            Dialog::EndProgram { id, name } => {
+                ui.add(Text::new(format!("Closing this terminal ends {name}.")).wrap());
+                let (go, cancel) = buttons(ui, "End it", true);
+                if go {
+                    app.panel.close(*id);
+                }
+                !go && !cancel
+            }
             Dialog::Unsaved { tabs, quit } => {
                 let names: Vec<&str> =
                     tabs.iter().filter_map(|i| Some(app.docs.get(*i)?.name.as_str())).collect();
@@ -957,7 +1127,7 @@ fn can_need(ws: &Workspace, from: &Label) -> Vec<(Label, Kind)> {
     let Some((_, t)) = ws.target(from) else { return vec![] };
     let accepts =
         t.rule.as_ref().map_or(vec![Kind::Library, Kind::Other], |(_, r)| r.deps_on.clone());
-    ws.targets()
+    ws.shown()
         .filter(|(_, o)| o.label != *from && accepts.contains(&o.kind))
         .filter(|(_, o)| !t.deps.iter().any(|d| d.label == o.label))
         .filter(|(_, o)| ws.dep_path(&o.label, from).is_none())
@@ -973,6 +1143,136 @@ fn ago(epoch: u64) -> String {
         60..3600 => format!("{} min ago", s / 60),
         3600..86_400 => format!("{} h ago", s / 3600),
         _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+impl AddPackage {
+    fn ui(&mut self, ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) -> bool {
+        let Some(ws) = &app.ws else { return false };
+        if let Some((program, how)) = &self.missing {
+            ui.add(Text::new(format!("This needs {program}, which is not installed.")).wrap());
+            if !how.is_empty() {
+                label(ui, "Install it with");
+                let code = RichText::new(how).font(theme::mono(12.0)).color(theme::TEXT);
+                ui.add(Text::new(code).wrap());
+                ui.add_space(4.0);
+                if ui.button("Copy").clicked() {
+                    acts.push(Act::Copy(how.clone()));
+                }
+            }
+            let (again, cancel) = buttons(ui, "Look again", true);
+            if again {
+                let own = |(a, b): (&str, &str)| (a.to_string(), b.to_string());
+                self.missing = packages::missing(&self.from).map(own);
+            }
+            return !cancel;
+        }
+        label(ui, "For");
+        let shown = self.to.as_ref().map_or("Nothing yet".into(), Label::to_string);
+        ComboBox::from_id_salt("for").width(ui.available_width()).selected_text(shown).show_ui(
+            ui,
+            |ui| {
+                let fits = |t: &skedit_core::workspace::Target| {
+                    ws.registry(t).is_some_and(|r| r.dir == self.from.dir)
+                };
+                for (_, t) in ws.shown().filter(|(_, t)| fits(t)) {
+                    let text = t.label.to_string();
+                    ui.selectable_value(&mut self.to, Some(t.label.clone()), text);
+                }
+                ui.selectable_value(&mut self.to, None, "Nothing yet");
+            },
+        );
+        ui.add_space(4.0);
+        let hint = format!("Search {}", self.from.name);
+        if field(ui, "search", &mut self.text, &hint, true).changed() {
+            self.changed = Instant::now();
+            self.picked = None;
+        }
+        let text = self.text.trim().to_string();
+        // Searching while someone is still typing is no use to anyone.
+        let pause = Duration::from_millis(400);
+        if text.len() > 1 && text != self.asked && self.working.is_none() {
+            if self.changed.elapsed() >= pause {
+                let (tx, rx) = channel();
+                let (from, root, ctx) = (self.from.clone(), ws.root.clone(), ui.ctx().clone());
+                self.asked.clone_from(&text);
+                self.working = Some(rx);
+                let what = text.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(packages::search(&from, &root, &what));
+                    ctx.request_repaint();
+                });
+            } else {
+                ui.ctx().request_repaint_after(pause);
+            }
+        }
+        if let Some(r) = self.working.as_ref().and_then(|w| w.try_recv().ok()) {
+            self.working = None;
+            (self.found, self.error) = match r {
+                Ok(f) => (f, String::new()),
+                Err(e) => (vec![], e),
+            };
+        }
+        let have: Vec<&Label> = packages::list(ws, &self.from).collect();
+        let near: Vec<&Label> = have
+            .iter()
+            .copied()
+            .filter(|l| fuzzy(&text.to_lowercase(), &l.name).is_some())
+            .collect();
+        ui.add_space(2.0);
+        list(ui, 250.0, |ui| {
+            let amber = theme::kind(Kind::Other);
+            for l in &near {
+                let on = self.picked.as_ref() == Some(&l.name);
+                let note = format!("{}  already here", packages::version(ws, l));
+                if row(ui, icons::CHECK, theme::OLIVE, &l.name, &note, on).clicked() {
+                    self.picked = Some(l.name.clone());
+                }
+            }
+            for f in self.found.iter().filter(|f| !near.iter().any(|l| l.name == f.name)) {
+                let on = self.picked.as_ref() == Some(&f.name);
+                let note = format!("{}  {}", f.version, f.about);
+                let r = row(ui, icons::PACKAGE, amber, &f.name, &note, on);
+                if r.on_hover_text(&f.about).clicked() {
+                    self.picked = Some(f.name.clone());
+                }
+            }
+            if near.is_empty() && self.found.is_empty() {
+                let text = match (&self.working, text.len() > 1, self.error.is_empty()) {
+                    (_, _, false) => self.error.clone(),
+                    (Some(_), ..) => "Searching…".into(),
+                    (_, true, _) if text == self.asked => "Nothing by that name".into(),
+                    (_, true, _) => "Searching…".into(),
+                    _ => "Type a name, or what it should do".into(),
+                };
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new(text).color(theme::FAINT)));
+            }
+        });
+        // A name typed in full is as good as one picked.
+        let exact = || self.found.iter().find(|f| f.name == text).map(|f| f.name.clone());
+        let name = self.picked.clone().or_else(exact);
+        ui.columns(2, |c| {
+            label(&mut c[0], "Version");
+            field(&mut c[0], "version", &mut self.version, "newest", false);
+            label(&mut c[1], "Features");
+            field(&mut c[1], "features", &mut self.features, "the usual ones", false);
+        });
+        let go = name.as_ref().map_or("Add".into(), |n| format!("Add {n}"));
+        let (go, cancel) = buttons(ui, &go, name.is_some() && !app.busy());
+        if go && let Some(name) = name {
+            let features: Vec<&str> =
+                self.features.split([',', ' ']).filter(|f| !f.is_empty()).collect();
+            let what = Change::Add {
+                name,
+                version: self.version.trim().into(),
+                features: features.join(","),
+                to: self.to.clone(),
+            };
+            acts.push(Act::Packages(Box::new(self.from.clone()), what));
+            return false;
+        }
+        !cancel
     }
 }
 
@@ -1294,7 +1594,8 @@ pub fn show(ctx: &Context, app: &mut App, acts: &mut Vec<Act>) {
     let (title, sub) = d.title();
     let width: f32 = match &d {
         Dialog::NewProject(_) | Dialog::NewWorkspace(_) => 680.0,
-        Dialog::Unsaved { .. } | Dialog::Conflict { .. } => 440.0,
+        Dialog::Unsaved { .. } | Dialog::Conflict { .. } | Dialog::EndProgram { .. } => 440.0,
+        Dialog::DebugInfo { .. } | Dialog::Condition { .. } => 440.0,
         _ => 540.0,
     };
     let width = width.min(ctx.content_rect().width() - 60.0);

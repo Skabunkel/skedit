@@ -9,7 +9,8 @@ use crate::tree::{Mark, Row};
 use crate::widgets::{self, MenuItem, item, menu_line};
 use eframe::egui::Ui;
 use skedit_core::build::Verb;
-use skedit_core::template::Kind;
+use skedit_core::packages::{self, Change};
+use skedit_core::template::{Kind, Packages};
 use skedit_core::workspace::{Label, Project, Target, Workspace, join, main_target};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,9 @@ pub enum Node {
     Target(Label),
     Deps(Label),
     Dep(Label, Label),
+    /// The folder with packages from elsewhere, and one of those.
+    Registry(String),
+    Package(Label),
     /// Where new files go: target, category, folder from the root.
     Folder(Label, Option<String>, String),
     File(Label, PathBuf),
@@ -39,7 +43,11 @@ impl Node {
             | Node::Dep(l, _)
             | Node::Folder(l, ..)
             | Node::File(l, _) => Some(l),
-            Node::Group(_) | Node::Broken(_) | Node::Orphan(_) => None,
+            Node::Group(_)
+            | Node::Broken(_)
+            | Node::Orphan(_)
+            | Node::Registry(_)
+            | Node::Package(_) => None,
         }
     }
 }
@@ -117,6 +125,9 @@ impl Builder<'_> {
 
     fn project(&mut self, p: &Project, depth: usize) {
         let key = format!("p:{}", p.dir);
+        if let Some(from) = self.ws.packages_in(p) {
+            return self.packages(p, from, &key, depth);
+        }
         if p.error.is_some() || p.targets.is_empty() {
             let mut row = Row::new(&key, depth, p.name(), Node::Broken(p.build_file.clone()));
             row = row.icon(icons::BOX, theme::FAINT).note("no targets");
@@ -178,6 +189,37 @@ impl Builder<'_> {
         }
     }
 
+    /// Only what others can use. What those need in turn is their business.
+    fn packages(&mut self, p: &Project, from: &Packages, key: &str, depth: usize) {
+        let all: Vec<&Label> = packages::list(self.ws, from).collect();
+        let row = Row::new(key, depth, &from.name, Node::Registry(p.dir.clone()));
+        let mut row = row.icon(icons::BOXES, theme::TEXT3).note(plural(all.len(), &from.label));
+        row.tip = format!("Listed in {}/{}", p.dir, from.manifest);
+        row.bold = true;
+        if let Some(e) = &p.error {
+            row.mark = Mark::Alert;
+            row.tip = e.clone();
+        }
+        self.rows.push(row.expandable());
+        if !self.open(key, false) {
+            return;
+        }
+        for l in all.into_iter().filter(|l| l.name.to_lowercase().contains(&self.filter)) {
+            let users = self.ws.dependents(l).len();
+            let row = Row::new(format!("k:{l}"), depth + 1, &l.name, Node::Package(l.clone()));
+            let mut row = row
+                .icon(icons::PACKAGE, theme::kind(Kind::Other))
+                .note(packages::version(self.ws, l));
+            row.tip = match users {
+                0 => "Nothing uses it".into(),
+                n => format!("Used by {}", plural(n, "target")),
+            };
+            row.dim = users == 0;
+            row.mark = mark(self.app.built.get(l));
+            self.rows.push(row);
+        }
+    }
+
     fn contents(&mut self, p: &Project, t: &Target, depth: usize) {
         if !t.deps.is_empty() && self.filter.is_empty() {
             let key = format!("d:{}", t.label);
@@ -192,6 +234,11 @@ impl Builder<'_> {
                     let node = Node::Dep(t.label.clone(), d.label.clone());
                     let mut row = Row::new(key, depth + 1, d.label.from_package(&t.label), node);
                     row = match known {
+                        Some((p, _)) if p.packages.is_some() => {
+                            row.text = d.label.name.clone();
+                            row.icon(icons::PACKAGE, theme::kind(Kind::Other))
+                                .note(packages::version(self.ws, &d.label))
+                        }
                         Some((_, k)) => row.icon(kind_icon(k.kind), theme::kind(k.kind)),
                         None => row.icon(icons::PACKAGE, theme::FAINT).note("elsewhere"),
                     };
@@ -312,21 +359,54 @@ pub fn file_icon(name: &str) -> Icon {
     }
 }
 
+/// "Add crate…", where there is such a thing.
+fn add_package(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
+    let from = app.ws.as_ref().and_then(|ws| ws.registry(ws.target(l)?.1));
+    if let Some(from) = from
+        && item(ui, MenuItem::new(icons::PACKAGE, &format!("Add {}…", from.label)))
+    {
+        acts.push(Act::Dialog(Dialog::add_package(from.clone(), Some(l.clone()))));
+    }
+}
+
+/// What can be done to a package from elsewhere.
+fn package_menu(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
+    let from = |ws: &Workspace| ws.packages_in(ws.target(l)?.0).cloned();
+    let Some(from) = app.ws.as_ref().and_then(from) else { return };
+    if item(ui, MenuItem::new(icons::HAMMER, "Build")) {
+        acts.push(Act::Build(Verb::Build, vec![l.clone()]));
+    }
+    if app.view != View::Build && item(ui, MenuItem::new(icons::NETWORK, "Show in build graph")) {
+        acts.push(Act::Select(l.clone()));
+        acts.push(Act::Cmd(Cmd::ViewBuild));
+    }
+    if item(ui, MenuItem::new(icons::FILE_TEXT, "Copy label")) {
+        acts.push(Act::Copy(l.to_string()));
+    }
+    menu_line(ui);
+    if item(ui, MenuItem::new(icons::X, &format!("Remove {}…", from.label))) {
+        acts.push(Act::Dialog(Dialog::RemovePackage { from: Box::new(from), it: l.clone() }));
+    }
+}
+
 /// What can be done to a target. The build view offers the same.
 pub fn target_menu(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
     let Some(t) = app.target(l) else { return };
+    if app.ws.as_ref().is_some_and(|ws| ws.is_package(l)) {
+        return package_menu(ui, app, l, acts);
+    }
     let key = |c| crate::commands::key_text(ui.ctx(), crate::commands::info(c));
-    let (build, run, test) = (key(Cmd::BuildProject), key(Cmd::RunProject), key(Cmd::TestProject));
+    let (build, test) = (key(Cmd::BuildProject), key(Cmd::TestProject));
     if item(ui, MenuItem::new(icons::HAMMER, "Build").key(build)) {
         acts.push(Act::Build(Verb::Build, vec![l.clone()]));
-    }
-    if t.kind == Kind::Binary && item(ui, MenuItem::new(icons::PLAY, "Run").key(run)) {
-        acts.push(Act::Build(Verb::Run, vec![l.clone()]));
     }
     if t.kind == Kind::Test && item(ui, MenuItem::new(icons::FLASK, "Test").key(test)) {
         acts.push(Act::Build(Verb::Test, vec![l.clone()]));
     }
     menu_line(ui);
+    if t.kind == Kind::Binary {
+        crate::debug::run_items(ui, l, acts);
+    }
     if t.rule.is_some() {
         if item(ui, MenuItem::new(icons::FILE_PLUS, "Add new file…")) {
             acts.push(Act::Dialog(Dialog::new_file(app, Some((l.clone(), None, None)))));
@@ -337,6 +417,7 @@ pub fn target_menu(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
         if item(ui, MenuItem::new(icons::LINK, "Add dependency…")) {
             acts.push(Act::Dialog(Dialog::add_dep(l.clone())));
         }
+        add_package(ui, app, l, acts);
         menu_line(ui);
     }
     if item(ui, MenuItem::new(icons::BOXES, "Edit build file")) {
@@ -395,6 +476,33 @@ fn menu(ui: &mut Ui, app: &App, node: &Node, acts: &mut Vec<Act>) {
         Node::Deps(l) => {
             if item(ui, MenuItem::new(icons::LINK, "Add dependency…")) {
                 acts.push(Act::Dialog(Dialog::add_dep(l.clone())));
+            }
+            add_package(ui, app, l, acts);
+        }
+        Node::Package(l) => package_menu(ui, app, l, acts),
+        Node::Registry(dir) => {
+            let Some(ws) = &app.ws else { return };
+            let p = ws.projects.iter().find(|p| p.dir == *dir);
+            let Some(from) = p.and_then(|p| ws.packages_in(p)) else { return };
+            let change = |what| Act::Packages(Box::new(from.clone()), what);
+            if item(ui, MenuItem::new(icons::PLUS, &format!("Add {}…", from.label))) {
+                let to = app.current_target().filter(|l| {
+                    let r = ws.target(l).and_then(|(_, t)| ws.registry(t));
+                    r.is_some_and(|r| r.dir == from.dir)
+                });
+                acts.push(Act::Dialog(Dialog::add_package(from.clone(), to)));
+            }
+            let text = format!("Update all {}s", from.label);
+            if item(ui, MenuItem::new(icons::REFRESH, &text).enabled(!app.busy())) {
+                acts.push(change(Change::Update));
+            }
+            menu_line(ui);
+            if item(ui, MenuItem::new(icons::FILE_TEXT, &format!("Edit {}", from.manifest))) {
+                acts.push(Act::Open(ws.root.join(dir).join(&from.manifest)));
+            }
+            let text = MenuItem::new(icons::BOXES, "Write the build file again");
+            if item(ui, text.enabled(!app.busy())) {
+                acts.push(change(Change::Sync));
             }
         }
         Node::Dep(from, to) => {
@@ -546,7 +654,8 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     let rows = Builder { app, ws, rows: vec![], filter }.all();
     let mut tree = std::mem::take(&mut app.projects_tree);
     let before = tree.selected.clone();
-    let open_by_default = |n: &Node| !matches!(n, Node::Project(_) | Node::Deps(_));
+    let open_by_default =
+        |n: &Node| !matches!(n, Node::Project(_) | Node::Deps(_) | Node::Registry(_));
     let picked = tree.show(
         ui,
         "projects",
@@ -575,6 +684,7 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 acts.push(Act::Select(l.clone()));
                 acts.push(Act::Open(p.clone()));
             }
+            Node::Package(l) => acts.push(Act::Select(l.clone())),
             Node::Orphan(p) | Node::Broken(p) => acts.push(Act::Open(p.clone())),
             _ if row.expandable => tree.toggle(&row.key),
             _ => {}
@@ -589,6 +699,10 @@ impl App {
         let dir = split(&p.dir).0;
         if !dir.is_empty() {
             tree.set_open(&format!("g:{dir}"), true, true);
+        }
+        if p.packages.is_some() {
+            tree.set_open(&format!("p:{}", p.dir), false, true);
+            return tree.select(format!("k:{l}"));
         }
         if p.targets.len() == 1 {
             return tree.select(format!("p:{}", p.dir));

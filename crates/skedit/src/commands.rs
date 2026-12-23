@@ -33,7 +33,9 @@ pub enum Cmd {
     ViewFiles,
     ViewProjects,
     ViewBuild,
-    ToggleOutput,
+    ToggleSidebar,
+    TogglePanel,
+    NewTerminal,
     ToggleAllFiles,
     Refresh,
     Palette,
@@ -45,12 +47,22 @@ pub enum Cmd {
     Complete,
     AddFile,
     AddDependency,
+    AddPackage,
     EditBuildFile,
     BuildProject,
     BuildAll,
     TestProject,
     TestAll,
     RunProject,
+    DebugProject,
+    WatchMemory,
+    Pause,
+    StepOver,
+    StepInto,
+    StepOut,
+    ToggleBreakpoint,
+    ShowPerformance,
+    ViewDebug,
     StopBuild,
     FormatBuildFiles,
 }
@@ -65,7 +77,7 @@ pub struct Info {
     pub line: bool,
 }
 
-pub const MENUS: [&str; 6] = ["File", "Edit", "Selection", "View", "Go", "Project"];
+pub const MENUS: [&str; 7] = ["File", "Edit", "Selection", "View", "Go", "Project", "Run"];
 
 const C: Modifiers = Modifiers::COMMAND;
 const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
@@ -128,7 +140,10 @@ pub const ALL: &[Info] = &[
     l(c(Cmd::ViewProjects, "View", "Projects", icons::KANBAN, Some((C, Key::Num1)))),
     c(Cmd::ViewFiles, "View", "Files", icons::FILE, Some((C, Key::Num2))),
     c(Cmd::ViewBuild, "View", "Build graph", icons::NETWORK, Some((C, Key::Num3))),
-    l(c(Cmd::ToggleOutput, "View", "Build output", icons::TERMINAL, Some((C, Key::J)))),
+    c(Cmd::ViewDebug, "View", "Debug", icons::BUG, Some((C, Key::Num4))),
+    l(c(Cmd::ToggleSidebar, "View", "Sidebar", icons::PANEL_LEFT, Some((C, Key::E)))),
+    c(Cmd::TogglePanel, "View", "Terminal and output", icons::TERMINAL, Some((C, Key::J))),
+    c(Cmd::NewTerminal, "View", "New terminal", icons::PLUS, Some((CS, Key::J))),
     c(Cmd::ToggleAllFiles, "View", "Show files outside the build", icons::EYE, None),
     c(Cmd::Refresh, "View", "Read everything again", icons::REFRESH, None),
     c(Cmd::QuickOpen, "Go", "Go to file…", icons::SEARCH, Some((C, Key::P))),
@@ -139,14 +154,23 @@ pub const ALL: &[Info] = &[
     c(Cmd::PrevTab, "Go", "Previous tab", icons::CHEVRON_RIGHT, Some((CS, Key::Tab))),
     c(Cmd::AddFile, "Project", "Add existing files…", icons::FILE_PLUS, None),
     c(Cmd::AddDependency, "Project", "Add dependency…", icons::LINK, None),
+    c(Cmd::AddPackage, "Project", "Add package…", icons::PACKAGE, None),
     c(Cmd::EditBuildFile, "Project", "Edit build file", icons::BOXES, None),
     l(c(Cmd::BuildProject, "Project", "Build project", icons::HAMMER, Some((C, Key::B)))),
     c(Cmd::BuildAll, "Project", "Build everything", icons::HAMMER, Some((CS, Key::B))),
     c(Cmd::TestProject, "Project", "Test project", icons::FLASK, Some((C, Key::T))),
     c(Cmd::TestAll, "Project", "Test everything", icons::FLASK, Some((CS, Key::T))),
-    c(Cmd::RunProject, "Project", "Run project", icons::PLAY, Some((N, Key::F5))),
-    c(Cmd::StopBuild, "Project", "Stop", icons::STOP, Some((S, Key::F5))),
     l(c(Cmd::FormatBuildFiles, "Project", "Format build files", icons::FILE_CODE, None)),
+    c(Cmd::DebugProject, "Run", "Debug, or go on", icons::BUG, Some((N, Key::F5))),
+    c(Cmd::RunProject, "Run", "Run", icons::PLAY, Some((C, Key::F5))),
+    c(Cmd::WatchMemory, "Run", "Run and watch memory", icons::MEMORY, Some((CS, Key::F5))),
+    c(Cmd::StopBuild, "Run", "Stop", icons::STOP, Some((S, Key::F5))),
+    l(c(Cmd::StepOver, "Run", "Step over", icons::STEP_OVER, Some((N, Key::F10)))),
+    c(Cmd::StepInto, "Run", "Step into", icons::STEP_INTO, Some((N, Key::F11))),
+    c(Cmd::StepOut, "Run", "Step out", icons::STEP_OUT, Some((S, Key::F11))),
+    c(Cmd::Pause, "Run", "Pause", icons::PAUSE, Some((N, Key::F6))),
+    l(c(Cmd::ToggleBreakpoint, "Run", "Add or remove breakpoint", icons::BUG, Some((N, Key::F9)))),
+    c(Cmd::ShowPerformance, "Run", "Performance", icons::ACTIVITY, None),
 ];
 
 pub fn info(cmd: Cmd) -> &'static Info {
@@ -154,17 +178,25 @@ pub fn info(cmd: Cmd) -> &'static Info {
 }
 
 pub fn key_text(ctx: &Context, i: &Info) -> String {
-    i.key.map(|k| ctx.format_shortcut(&k)).unwrap_or_default()
+    let text = i.key.map(|k| ctx.format_shortcut(&k)).unwrap_or_default();
+    // What is on the key says more than what it is called.
+    let names = [("Slash", "/"), ("Comma", ","), ("Backtick", "`"), ("Backslash", "\\")];
+    let found = names.iter().find_map(|(n, k)| Some(format!("{}{k}", text.strip_suffix(n)?)));
+    found.unwrap_or(text)
 }
 
 /// The commands whose shortcuts were pressed. With `elsewhere`, the keyboard is
 /// in some text field, and shortcuts for editing are not meant for the editor.
-pub fn pressed(ctx: &Context, elsewhere: bool) -> Vec<Cmd> {
+///
+/// With `terminal`, the keyboard is in a terminal, where most of them mean
+/// something else.
+pub fn pressed(ctx: &Context, elsewhere: bool, terminal: bool, debugging: bool) -> Vec<Cmd> {
     // Longer shortcuts go first, or Ctrl+S would swallow Ctrl+Shift+S.
     let mut all: Vec<&Info> = ALL
         .iter()
         .filter(|i| {
             i.key.is_some()
+                && !(terminal && !in_terminal(i, debugging))
                 && !(elsewhere && (i.menu == "Selection" || matches!(i.cmd, Cmd::Undo | Cmd::Redo)))
         })
         .collect();
@@ -175,11 +207,27 @@ pub fn pressed(ctx: &Context, elsewhere: bool) -> Vec<Cmd> {
             .filter(|i| i.key.is_some_and(|k| input.consume_shortcut(&k)))
             .map(|i| i.cmd)
             .collect();
+        if input.consume_key(Modifiers::CTRL, Key::Backtick) {
+            out.push(Cmd::TogglePanel);
+        }
         if !elsewhere && input.consume_key(C, Key::Y) {
             out.push(Cmd::Redo);
         }
         out
     })
+}
+
+/// Shortcuts that work in a terminal too: no shell has a use for them. On a Mac
+/// that goes for everything with the Command key. Some programs do have a use for
+/// F5 and the like, so the debugger gets those only when there is one.
+fn in_terminal(i: &Info, debugging: bool) -> bool {
+    let Some(k) = i.key else { return false };
+    let shift = k.modifiers.shift && k.modifiers.command;
+    let debug = debugging && i.menu == "Run";
+    i.cmd == Cmd::TogglePanel
+        || shift
+        || debug
+        || (cfg!(target_os = "macos") && k.modifiers.command)
 }
 
 #[cfg(test)]

@@ -16,6 +16,11 @@ language(
     lsp_project = "compile_commands",
     lsp_flags = ["-std=c17", "-Wall"],
     formatter = ["clang-format", "--assume-filename={{file}}"],
+    # The first one that starts is used.
+    debuggers = [
+        ["gdb", "-q", "-iex", "set inferior-tty {{tty}}", "-i", "dap"],
+        ["lldb-dap"],
+    ],
     line_comment = "//",
     block_comment = ["/*", "*/"],
     strings = ["\""],

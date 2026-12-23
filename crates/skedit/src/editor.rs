@@ -10,8 +10,12 @@ use eframe::egui::{
     self, Color32, CursorIcon, Event, EventFilter, Galley, Id, ImeEvent, Key, Modifiers, Pos2,
     Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
+use skedit_core::dap::Breakpoint;
 use skedit_core::lsp::{Diagnostic, Severity};
 use std::sync::Arc;
+
+/// Room for breakpoints, left of the line numbers.
+const SIDE: f32 = 14.0;
 
 pub struct Look<'a> {
     pub font_size: f32,
@@ -22,6 +26,10 @@ pub struct Look<'a> {
     pub needle: Option<(&'a str, bool)>,
     /// A list is open at the cursor and wants the arrow keys.
     pub popup: bool,
+    /// Breakpoints, and whether something can stop there.
+    pub breaks: &'a [(Breakpoint, bool)],
+    /// Where the program stopped. False: it is further on, in something this calls.
+    pub here: Option<(u32, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,6 +52,8 @@ pub struct Out {
     /// Just under the cursor.
     pub cursor: Pos2,
     pub scrolled: bool,
+    /// The line where someone clicked in the space for breakpoints.
+    pub gutter: Option<u64>,
 }
 
 /// One laid out line, or the visible part of it.
@@ -123,7 +133,7 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
     let ppp = ui.ctx().pixels_per_point();
     let row_h = (row_h * 1.35 * ppp).round() / ppp;
     let digits = doc.buffer.lines().to_string().len().max(3) as f32;
-    let gutter = (digits + 3.0) * char_w;
+    let gutter = (digits + 3.0) * char_w + SIDE;
     let text = Rect::from_min_max(rect.min + vec2(gutter, 6.0), rect.max - vec2(14.0, 0.0));
     let l = Layout { ui, font: font.clone(), char_w, view_w: text.width() };
 
@@ -134,6 +144,7 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
         hover: None,
         cursor: text.min,
         scrolled: false,
+        gutter: None,
         response: response.clone(),
     };
 
@@ -218,7 +229,12 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
     let mods = ui.input(|i| i.modifiers);
     if let Some(p) = response.interact_pointer_pos().filter(|p| p.x < bar.left()) {
         let at = offset_at(doc, p);
-        if response.triple_clicked() || (response.clicked() && !on_text(p)) {
+        let aside = p.x < rect.left() + SIDE + 4.0;
+        if aside && (response.clicked() || response.is_pointer_button_down_on()) {
+            if response.clicked() {
+                out.gutter = Some(doc.buffer.line_of(at));
+            }
+        } else if response.triple_clicked() || (response.clicked() && !on_text(p)) {
             doc.go(at, false);
             doc.select_line();
             doc.reveal = Reveal::No;
@@ -261,6 +277,13 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
         }
     }
 
+    // Where a click would put a breakpoint.
+    let aside = |p: &Pos2| p.x < rect.left() + SIDE + 4.0;
+    let pointed = response.hover_pos().filter(aside).map(|p| {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ((f64::from(p.y - text.top()) + doc.top).max(0.0) / f64::from(row_h)) as u64
+    });
+
     // ---- painting
     let p = ui.painter_at(rect);
     let tp = ui.painter_at(Rect::from_min_max(pos2(text.left() - 1.0, rect.top()), text.max));
@@ -272,7 +295,12 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
         let y = y_of(*n);
         let band = |a: f32, b: f32| Rect::from_min_max(pos2(x0 + a, y), pos2(x0 + b, y + row_h));
         let (start, end) = (doc.buffer.line_start(*n), doc.buffer.line_end(*n));
-        if *n == cursor_line && sel.is_empty() {
+        let here = look.here.filter(|h| u64::from(h.0) == *n);
+        if let Some((_, first)) = here {
+            let whole = Rect::from_min_max(pos2(rect.left(), y), pos2(bar.left(), y + row_h));
+            let color = if first { theme::AMBER } else { theme::SLATE };
+            p.rect_filled(whole, 0, color.gamma_multiply(0.18));
+        } else if *n == cursor_line && sel.is_empty() {
             let whole = Rect::from_min_max(pos2(rect.left(), y), pos2(bar.left(), y + row_h));
             p.rect_filled(whole, 0, Color32::from_rgb(0x22, 0x1d, 0x1a));
         }
@@ -324,6 +352,20 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
             None if *n == cursor_line => theme::TEXT2,
             None => theme::FAINT,
         };
+        let dot = pos2(rect.left() + 10.0, y + row_h / 2.0);
+        let size = (row_h * 0.27).min(5.5);
+        if let Some((b, placed)) = look.breaks.iter().find(|(b, _)| u64::from(b.line) == *n) {
+            crate::debug::dot_at(&p, dot, size, b, *placed);
+        } else if pointed == Some(*n) {
+            p.circle_filled(dot, size, theme::RED.gamma_multiply(0.35));
+        }
+        if let Some((_, first)) = here {
+            let color = if first { theme::AMBER } else { theme::SLATE };
+            let (w, h) = (size * 0.9, size * 0.8);
+            let points =
+                vec![dot + vec2(-w * 0.6, -h), dot + vec2(w, 0.0), dot + vec2(-w * 0.6, h)];
+            p.add(egui::Shape::convex_polygon(points, color, Stroke::new(1.0, theme::WINDOW)));
+        }
         let right = rect.left() + gutter - char_w * 1.5;
         p.text(
             pos2(right, y + row_h / 2.0),

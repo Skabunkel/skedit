@@ -102,6 +102,10 @@ fn menu(ui: &mut Ui, app: &App, n: &Node, acts: &mut Vec<Act>) {
         }
     }
     menu_line(ui);
+    let dir = if n.dir { Some(n.path.as_path()) } else { n.path.parent() };
+    if item(ui, MenuItem::new(icons::TERMINAL, "Open terminal here")) {
+        acts.push(Act::NewTerminal(dir.map(Path::to_path_buf)));
+    }
     if item(ui, MenuItem::new(icons::FILE_TEXT, "Copy path")) {
         acts.push(Act::Copy(n.path.display().to_string()));
     }

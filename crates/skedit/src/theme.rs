@@ -6,7 +6,8 @@ use eframe::egui::{
 };
 use skedit_core::highlight::Class;
 use skedit_core::template::{Kind, Settings};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -71,6 +72,72 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// Prompts like to use symbols from Nerd Fonts, which ours does not have. If one
+/// is installed, it fills in. Looking for it can wait until there is a terminal.
+pub fn add_symbols(ctx: &Context, s: &Settings) {
+    if SYMBOLS.get().is_none() {
+        let _ =
+            SYMBOLS.set(find_symbols().into_iter().filter_map(|p| std::fs::read(p).ok()).collect());
+        apply(ctx, s);
+    }
+}
+
+static SYMBOLS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+
+/// The best font with prompt symbols, and one with arrows, boxes and the like.
+fn find_symbols() -> Vec<PathBuf> {
+    let home = skedit_core::dirs::home().unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = match () {
+        () if cfg!(windows) => vec![
+            "C:\\Windows\\Fonts".into(),
+            home.join("AppData\\Local\\Microsoft\\Windows\\Fonts"),
+        ],
+        () if cfg!(target_os = "macos") => {
+            vec![
+                home.join("Library/Fonts"),
+                "/Library/Fonts".into(),
+                "/System/Library/Fonts".into(),
+            ]
+        }
+        () => vec![
+            home.join(".local/share/fonts"),
+            home.join(".fonts"),
+            "/usr/share/fonts".into(),
+            "/usr/local/share/fonts".into(),
+        ],
+    };
+    let mut best: [Option<(u8, PathBuf)>; 2] = [None, None];
+    let mut left = 5000;
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (path, name) = (e.path(), e.file_name().to_string_lossy().replace(' ', ""));
+            left -= 1;
+            if left == 0 {
+                dirs.clear();
+                break;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+                continue;
+            }
+            let (slot, score) = match &*name {
+                n if n.starts_with("SymbolsNerdFontMono") => (0, 3),
+                n if n.contains("NerdFontMono-Regular") => (0, 2),
+                n if n.contains("NerdFont-Regular") => (0, 1),
+                "DejaVuSansMono.ttf" => (1, 3),
+                "seguisym.ttf" | "AppleSymbols.ttf" => (1, 2),
+                "DejaVuSans.ttf" | "NotoSansSymbols2-Regular.ttf" => (1, 1),
+                _ => continue,
+            };
+            let font = name.ends_with(".ttf") || name.ends_with(".otf");
+            if font && best[slot].as_ref().is_none_or(|(s, _)| *s < score) {
+                best[slot] = Some((score, path));
+            }
+        }
+    }
+    best.into_iter().flatten().map(|(_, p)| p).collect()
+}
+
 /// Loads fonts and styles. Returns what went wrong with the user's own fonts.
 pub fn apply(ctx: &Context, s: &Settings) -> Vec<String> {
     let mut problems = Vec::new();
@@ -102,6 +169,13 @@ pub fn apply(ctx: &Context, s: &Settings) -> Vec<String> {
     put(FontFamily::Proportional, "ui");
     put(FontFamily::Monospace, "code");
     put(FontFamily::Name("bold".into()), "bold");
+    for (i, bytes) in SYMBOLS.get().into_iter().flatten().enumerate() {
+        let name = format!("symbols {i}");
+        fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes.clone())));
+        for list in fonts.families.values_mut() {
+            list.push(name.clone());
+        }
+    }
     ctx.set_fonts(fonts);
     ctx.set_zoom_factor(s.zoom);
 

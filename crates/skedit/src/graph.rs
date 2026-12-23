@@ -79,7 +79,8 @@ pub fn side(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         (Kind::Test, "Tests"),
         (Kind::Other, "Other"),
     ] {
-        let of_kind: Vec<_> = ws.targets().filter(|(_, t)| t.kind == kind).collect();
+        let of_kind: Vec<_> =
+            ws.shown().filter(|(p, t)| t.kind == kind && p.packages.is_none()).collect();
         if of_kind.is_empty() {
             continue;
         }
@@ -173,7 +174,7 @@ pub fn inspector(ui: &mut Ui, app: &App, acts: &mut Vec<Act>) {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if widgets::primary(ui, Some(icons::HAMMER), "Build", app.job.is_none()).clicked() {
+            if widgets::primary(ui, Some(icons::HAMMER), "Build", !app.busy()).clicked() {
                 acts.push(Act::Build(Verb::Build, vec![l.clone()]));
             }
             let more = match t.kind {
@@ -182,7 +183,7 @@ pub fn inspector(ui: &mut Ui, app: &App, acts: &mut Vec<Act>) {
                 _ => None,
             };
             if let Some((text, verb)) = more
-                && ui.add_enabled(app.job.is_none(), eframe::egui::Button::new(text)).clicked()
+                && ui.add_enabled(!app.busy(), eframe::egui::Button::new(text)).clicked()
             {
                 acts.push(Act::Build(verb, vec![l.clone()]));
             }

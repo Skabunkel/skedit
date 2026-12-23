@@ -30,11 +30,11 @@ fn color(line: &str) -> Color32 {
 }
 
 pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    let running = app.busy();
     let o = &mut app.output;
     widgets::bar(ui, 34.0, |ui| {
-        ui.label(RichText::new("Build output").font(theme::bold(12.5)).color(theme::TEXT));
+        ui.label(RichText::new("Output").font(theme::bold(12.5)).color(theme::TEXT));
         ui.add_space(6.0);
-        let running = app.job.is_some();
         if let Some((ok, took)) = o.result {
             let (text, c) = if ok { ("succeeded", theme::OLIVE) } else { ("failed", theme::RED) };
             widgets::chip(ui, &format!("{text} · {:.1}s", took.as_secs_f32()), c, true);
@@ -50,7 +50,7 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         ui.add_space(6.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::icon_button(ui, icons::X, "Close").clicked() {
-                o.open = false;
+                app.panel.open = false;
             }
             if running && widgets::icon_button(ui, icons::STOP, "Stop").clicked() {
                 acts.push(Act::Cmd(Cmd::StopBuild));

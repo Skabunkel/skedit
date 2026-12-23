@@ -1,27 +1,34 @@
 //! The editor's state, and what every command does to it.
 
 use crate::commands::Cmd;
+use crate::debug::{How, Running};
 use crate::dialogs::Dialog;
 use crate::doc::{self, Doc};
 use crate::graph::GraphView;
 use crate::lang::Servers;
+use crate::launch::{self, Mailbox, Want};
 use crate::palette::Palette;
+use crate::panel::{Panel, Slot};
 use crate::theme;
 use crate::tree::Tree;
-use eframe::egui::{Context, Pos2, ViewportCommand};
+use eframe::egui::{Context, Pos2, UserAttentionType, ViewportCommand};
 use skedit_core::buffer::Search;
 use skedit_core::build::{self, Job, Output, Verb};
+use skedit_core::dap::Step;
 use skedit_core::lsp::{Completion, Event};
 use skedit_core::ops::{self, Plan};
-use skedit_core::template::{SETTINGS_EXAMPLE, Settings, Templates};
+use skedit_core::packages::{self, Change};
+use skedit_core::template::{Packages, SETTINGS_EXAMPLE, Settings, Templates};
 use skedit_core::workspace::{Label, Target, Workspace, main_target};
 use skedit_core::{dirs, recent};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -30,6 +37,7 @@ pub enum View {
     Projects,
     Files,
     Build,
+    Debug,
 }
 
 /// What the last build said about a target.
@@ -61,6 +69,7 @@ pub enum Act {
     Select(Label),
     EditBuildFile(Label),
     RemoveDep(Label, Label),
+    Packages(Box<Packages>, Change),
     Exclude(PathBuf, Label),
     Include(PathBuf),
     Copy(String),
@@ -72,6 +81,18 @@ pub enum Act {
     ReplaceAll,
     Search(bool),
     OpenFolder(PathBuf),
+    NewTerminal(Option<PathBuf>),
+    CloseTerminal(u64),
+    /// Brings a line of a terminal to the top.
+    ScrollTerminal(u64, i64),
+    Launch(How, Label),
+    /// Adds or removes one.
+    Breakpoint(PathBuf, u32),
+    Watch(String),
+    /// Runs what a terminal ran once more.
+    Restart(u64),
+    /// Opens what a word in a terminal is about. The folder is where it was said.
+    Follow(String, Option<PathBuf>),
 }
 
 #[derive(Default)]
@@ -107,9 +128,19 @@ pub struct Hover {
 /// A file, line and column, the last two counting from one.
 pub type Place = (PathBuf, u32, u32);
 
+/// Getting packages, in the background.
+pub struct Fetch {
+    said: Receiver<Said>,
+    stop: Arc<AtomicBool>,
+}
+
+enum Said {
+    Line(String),
+    Done(Result<String, String>),
+}
+
 #[derive(Default)]
 pub struct OutputPanel {
-    pub open: bool,
     pub title: String,
     pub lines: Vec<(String, Option<Place>)>,
     pub started: Option<Instant>,
@@ -128,6 +159,8 @@ pub struct App {
     pub docs: Vec<Doc>,
     pub active: usize,
     pub view: View,
+    /// Whether the panel beside the rail is showing.
+    pub sidebar: bool,
     pub projects_tree: Tree,
     pub files_tree: Tree,
     pub build_tree: Tree,
@@ -140,7 +173,10 @@ pub struct App {
     pub selected: Option<Label>,
     pub graph: GraphView,
     pub output: OutputPanel,
+    pub panel: Panel,
+    pub running: Running,
     pub job: Option<Job>,
+    pub fetch: Option<Fetch>,
     pub built: HashMap<Label, Built>,
     pub dialog: Option<Dialog>,
     pub palette: Option<Palette>,
@@ -162,10 +198,21 @@ pub struct App {
     /// Where the word being completed starts, and in which tab.
     pub completing_at: Option<(u64, usize)>,
     pub recent: Option<Vec<recent::Recent>>,
+    mailbox: Option<Mailbox>,
+    guests: Vec<Guest>,
+}
+
+/// Files somebody waits for us to be done with.
+struct Guest {
+    files: Vec<PathBuf>,
+    /// Who waits. `None` is whoever started this window.
+    stream: Option<TcpStream>,
 }
 
 impl App {
-    pub fn new(ctx: &Context, open: Option<PathBuf>) -> App {
+    /// With `wait`, someone started us for just these files, and we are done when
+    /// they are closed.
+    pub fn new(ctx: &Context, open: &[Want], wait: bool) -> App {
         let settings = Settings::load();
         let mut problems = theme::apply(ctx, &settings);
         problems.extend(settings.problems.clone());
@@ -181,6 +228,7 @@ impl App {
             docs: vec![],
             active: 0,
             view: View::Files,
+            sidebar: true,
             projects_tree: Tree::default(),
             files_tree: Tree::default(),
             build_tree: Tree::default(),
@@ -191,7 +239,10 @@ impl App {
             selected: None,
             graph: GraphView::default(),
             output: OutputPanel::default(),
+            panel: Panel::default(),
+            running: Running::default(),
             job: None,
+            fetch: None,
             built: HashMap::new(),
             dialog: None,
             palette: None,
@@ -210,21 +261,92 @@ impl App {
             shown_tab: None,
             completing_at: None,
             recent: None,
+            mailbox: None,
+            guests: vec![],
         };
-        match open {
-            Some(p) if p.is_dir() => app.open_folder(&p),
-            Some(p) => {
-                if let Some(dir) = p.parent() {
-                    app.open_folder(dir);
-                }
-                app.open(&p);
-            }
-            None => {}
+        app.open_all(open);
+        if wait {
+            app.guests.push(Guest { files: app.open_paths(), stream: None });
         }
+        // Without this, every file gets a window of its own. No reason to fail.
+        app.mailbox = Mailbox::open(ctx).ok();
         if !problems.is_empty() {
             app.fail(problems.join("\n"));
         }
         app
+    }
+
+    fn open_paths(&self) -> Vec<PathBuf> {
+        self.docs.iter().filter_map(|d| d.path.clone()).collect()
+    }
+
+    /// Opens what was asked for on the command line. Files do not have to exist.
+    fn open_all(&mut self, files: &[Want]) {
+        for w in files {
+            if w.path.is_dir() {
+                let dir = fs::canonicalize(&w.path).ok();
+                if dir.is_none() || self.folder != dir {
+                    self.open_folder(&w.path);
+                }
+                continue;
+            }
+            if self.folder.is_none()
+                && self.docs.is_empty()
+                && let Some(dir) = launch::folder_of(&w.path)
+            {
+                self.open_folder(&dir);
+            }
+            if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&w.path)) {
+                self.active = i;
+            } else if !w.path.exists() {
+                let mut d = Doc::unsaved(&w.path);
+                let lang = self.language_of(Some(&w.path));
+                d.set_language(lang.as_ref(), self.plain_above());
+                self.docs.push(d);
+                self.active = self.docs.len() - 1;
+                self.focus_editor = true;
+            } else if self.open(&w.path)
+                && let (Some((line, col)), Some(d)) = (w.at, self.doc())
+            {
+                d.go_to_line(line - 1, col.max(1) - 1);
+            }
+        }
+    }
+
+    /// Takes files from other `skedit`s, and tells those that wait when theirs
+    /// are closed.
+    fn poll_mail(&mut self) {
+        if let Some(m) = &self.mailbox {
+            m.set_folder(self.folder.as_ref());
+        }
+        while let Some(a) = self.mailbox.as_ref().and_then(Mailbox::next) {
+            self.open_all(&a.files);
+            if a.waiting.is_some() {
+                let real = |w: &Want| fs::canonicalize(&w.path).unwrap_or(w.path.clone());
+                let files = a.files.iter().map(real).collect();
+                self.guests.push(Guest { files, stream: a.waiting });
+            }
+            for c in [
+                ViewportCommand::Minimized(false),
+                ViewportCommand::Focus,
+                // Where programs cannot take the focus, this makes us blink.
+                ViewportCommand::RequestUserAttention(UserAttentionType::Informational),
+            ] {
+                self.ctx.send_viewport_cmd(c);
+            }
+        }
+        if self.guests.is_empty() {
+            return;
+        }
+        let open = self.open_paths();
+        let (stay, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.guests)
+            .into_iter()
+            .partition(|g| g.files.iter().any(|f| open.contains(f)));
+        self.guests = stay;
+        // Anything else that got opened in the meantime keeps the window.
+        if gone.iter().any(|g| g.stream.is_none()) && self.docs.is_empty() {
+            self.quit();
+        }
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -248,6 +370,7 @@ impl App {
         self.close_folder();
         self.folder = Some(dir);
         self.view = View::Files;
+        self.sidebar = true;
         self.opening = true;
         self.rescan();
         // Most of the time this is over before anyone notices. When it is not,
@@ -315,8 +438,9 @@ impl App {
         }
         if first {
             self.selected =
-                self.ws.as_ref().and_then(|w| w.targets().next()).map(|(_, t)| t.label.clone());
+                self.ws.as_ref().and_then(|w| w.shown().next()).map(|(_, t)| t.label.clone());
             self.follow_active();
+            self.load_breakpoints();
         }
     }
 
@@ -448,7 +572,7 @@ impl App {
         match self.view {
             View::Projects => self.reveal_source(&p),
             View::Files => self.reveal_file(&p),
-            View::Build => {}
+            View::Build | View::Debug => {}
         }
     }
 
@@ -540,7 +664,7 @@ impl App {
     /// file or tree row that was picked last.
     pub fn current_target(&self) -> Option<Label> {
         let ws = self.ws.as_ref()?;
-        self.selected.clone().or_else(|| ws.targets().next().map(|(_, t)| t.label.clone()))
+        self.selected.clone().or_else(|| ws.shown().next().map(|(_, t)| t.label.clone()))
     }
 
     pub fn target(&self, l: &Label) -> Option<&Target> {
@@ -620,41 +744,134 @@ impl App {
     // ---- building
 
     pub fn build(&mut self, verb: Verb, targets: Vec<Label>) {
-        for i in 0..self.docs.len() {
-            if self.docs[i].buffer.is_dirty() && self.docs[i].path.is_some() && !self.save(i) {
-                return;
-            }
+        self.start_job(targets.clone(), move |ws, ctx| {
+            Job::start(ws, verb, targets, move || ctx.request_repaint())
+        });
+    }
+
+    /// Starts something that builds. False when it did not, and then that was said.
+    pub fn start_job(
+        &mut self,
+        targets: Vec<Label>,
+        make: impl FnOnce(&Workspace, Context) -> Result<Job, String>,
+    ) -> bool {
+        let r = self.try_job(targets, make);
+        r.map_err(|e| self.fail(e)).is_ok()
+    }
+
+    fn try_job(
+        &mut self,
+        targets: Vec<Label>,
+        make: impl FnOnce(&Workspace, Context) -> Result<Job, String>,
+    ) -> Result<(), String> {
+        if !self.save_all() {
+            return Err("Not everything could be saved".into());
         }
-        if self.job.is_some() {
-            return self.fail("A build is already running. Stop it first");
+        if self.busy() {
+            return Err("Something is being built already. Stop it first".into());
         }
-        let Some(ws) = &self.ws else { return self.fail("Open a workspace first") };
+        let ws = self.ws.as_ref().ok_or("Open a workspace first")?;
         if !ws.buildable {
             let what = if ws.engine == skedit_core::engine::Engine::Buck2 {
                 ".buckconfig"
             } else {
                 "MODULE.bazel"
             };
-            return self.fail(format!("This folder has no {what}, so it cannot be built"));
+            return Err(format!("This folder has no {what}, so it cannot be built"));
         }
+        let job = make(ws, self.ctx.clone())?;
+        let all: Vec<Label> = match targets.is_empty() {
+            true => ws.shown().map(|(_, t)| t.label.clone()).collect(),
+            false => targets,
+        };
+        for l in all {
+            self.built.insert(l, Built::Running);
+        }
+        self.output.lines.clear();
+        self.output.title = job.command.clone();
+        self.output.result = None;
+        self.output.started = Some(Instant::now());
+        self.panel.show(Slot::Output);
+        self.running.after = None;
+        self.job = Some(job);
+        Ok(())
+    }
+
+    /// Something is running that writes to the output panel.
+    pub fn busy(&self) -> bool {
+        self.job.is_some() || self.fetch.is_some()
+    }
+
+    fn save_all(&mut self) -> bool {
+        (0..self.docs.len()).all(|i| {
+            let d = &self.docs[i];
+            !d.buffer.is_dirty() || d.path.is_none() || self.save(i)
+        })
+    }
+
+    /// Adds, removes or updates packages from elsewhere.
+    pub fn change_packages(&mut self, from: Packages, what: Change) {
+        if self.busy() {
+            return self.fail("Something is running already. Stop it first");
+        }
+        if !self.save_all() {
+            return;
+        }
+        let Some(mut ws) = self.ws.clone() else { return };
+        let (tx, said) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.output = OutputPanel {
+            title: match &what {
+                Change::Add { name, .. } => format!("Adding {name} from {}", from.name),
+                Change::Remove { name } => format!("Removing {name}"),
+                Change::Update => format!("Updating everything from {}", from.name),
+                Change::Sync => format!("Writing the rules for everything from {}", from.name),
+            },
+            started: Some(Instant::now()),
+            ..OutputPanel::default()
+        };
+        self.panel.show(Slot::Output);
+        self.fetch = Some(Fetch { said, stop: stop.clone() });
         let ctx = self.ctx.clone();
-        match Job::start(ws, verb, targets, move || ctx.request_repaint()) {
-            Ok(job) => {
-                let all: Vec<Label> = match job.targets.is_empty() {
-                    true => ws.targets().map(|(_, t)| t.label.clone()).collect(),
-                    false => job.targets.clone(),
-                };
-                for l in all {
-                    self.built.insert(l, Built::Running);
-                }
-                self.output.lines.clear();
-                self.output.title = job.command.clone();
-                self.output.result = None;
-                self.output.started = Some(Instant::now());
-                self.output.open = true;
-                self.job = Some(job);
+        std::thread::spawn(move || {
+            let mut say = |l: String| {
+                let _ = tx.send(Said::Line(l));
+                ctx.request_repaint();
+            };
+            let done = packages::change(&mut ws, &from, &what, &stop, &mut say);
+            let _ = tx.send(Said::Done(done));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_fetch(&mut self) {
+        let Some(f) = &self.fetch else { return };
+        let mut done = None;
+        for s in f.said.try_iter() {
+            match s {
+                Said::Line(l) => self.output.lines.push((l, None)),
+                Said::Done(r) => done = Some(r),
             }
-            Err(e) => self.fail(e),
+        }
+        let Some(done) = done else { return };
+        self.fetch = None;
+        let took = self.output.started.map_or(Duration::ZERO, |s| s.elapsed());
+        self.output.result = Some((done.is_ok(), took));
+        self.look_at_disk();
+        self.forget_listings();
+        if let Some(mut ws) = self.ws.take() {
+            ws.reload();
+            self.set_workspace(ws);
+        }
+        match done {
+            Ok(m) => {
+                self.output.lines.push((m.clone(), None));
+                self.say(m);
+            }
+            Err(e) => {
+                self.output.lines.push(("Nothing was changed.".into(), None));
+                self.fail(e);
+            }
         }
     }
 
@@ -674,6 +891,7 @@ impl App {
                         self.output.lines.drain(..5_000);
                     }
                 }
+                Output::Program(p) => self.running.program = Some(p),
                 Output::End => ended = true,
             }
         }
@@ -699,9 +917,10 @@ impl App {
         let what = match verb {
             Verb::Build => "Build",
             Verb::Test => "Tests",
-            Verb::Run => "Run",
+            Verb::Run => "Build",
         };
         match ok {
+            true if verb == Verb::Run => self.start_program(),
             true => self.say(format!("{what} finished in {:.1}s", took.as_secs_f32())),
             // The output is on screen and says why.
             false => self.say(format!("{what} failed")),
@@ -712,7 +931,14 @@ impl App {
 
     /// Runs before anything is drawn.
     pub fn poll(&mut self) {
+        self.poll_mail();
         self.poll_job();
+        self.poll_fetch();
+        self.poll_terminals();
+        self.poll_debugger();
+        if self.servers.learned() {
+            self.rescan();
+        }
         if let Some(ws) = self.scan.as_ref().and_then(|s| s.try_recv().ok()) {
             self.scan = None;
             self.set_workspace(ws);
@@ -1037,6 +1263,37 @@ impl App {
                     self.open_at(&file, line, 0);
                 }
             }
+            Act::Launch(how, l) => self.launch(how, l),
+            Act::Breakpoint(p, line) => self.toggle_breakpoint(&p, line),
+            Act::Watch(w) => {
+                if !self.running.watches.contains(&w) {
+                    self.running.watches.push(w);
+                }
+            }
+            Act::NewTerminal(dir) => self.new_terminal(dir),
+            Act::CloseTerminal(id) => {
+                let busy = self.panel.terminals.iter().find(|t| t.id == id && t.busy());
+                match busy.map(|t| t.title()) {
+                    Some(name) => self.dialog = Some(Dialog::EndProgram { id, name }),
+                    None => self.panel.close(id),
+                }
+            }
+            Act::ScrollTerminal(id, line) => {
+                if let Some(t) = self.panel.terminals.iter().find(|t| t.id == id) {
+                    t.screen.lock().show(line);
+                }
+            }
+            Act::Restart(id) => {
+                let old = self.panel.terminals.iter().find(|t| t.id == id);
+                if let Some((how, l)) = old.and_then(|t| t.origin.clone()) {
+                    self.launch(how, l);
+                } else if let Some((spec, name)) = old.map(|t| (t.spec.clone(), t.name.clone())) {
+                    self.panel.close(id);
+                    self.start_terminal(spec, name);
+                }
+            }
+            Act::Follow(word, dir) => self.follow(&word, dir.as_deref()),
+            Act::Packages(from, what) => self.change_packages(*from, what),
             Act::RemoveDep(a, b) => self.try_run(|ws| ops::remove_dep(ws, &a, &b)),
             Act::Exclude(p, l) => self.try_run(|ws| ops::remove(ws, &p, Some(&l), false)),
             Act::Include(p) => self.try_run(|ws| {
@@ -1047,10 +1304,12 @@ impl App {
             Act::Copy(s) => self.ctx.copy_text(s),
             Act::ShowInFiles(p) => {
                 self.view = View::Files;
+                self.sidebar = true;
                 self.reveal_file(&p);
             }
             Act::ShowInProjects(p) => {
                 self.view = View::Projects;
+                self.sidebar = true;
                 self.reveal_source(&p);
             }
             Act::Line(path, line, col) => {
@@ -1113,10 +1372,30 @@ impl App {
             }
             Cmd::ViewFiles | Cmd::ViewProjects => {
                 self.view = if c == Cmd::ViewFiles { View::Files } else { View::Projects };
+                self.sidebar = true;
                 self.follow_active();
             }
-            Cmd::ViewBuild => self.view = View::Build,
-            Cmd::ToggleOutput => self.output.open = !self.output.open,
+            Cmd::ViewDebug => (self.view, self.sidebar) = (View::Debug, true),
+            Cmd::ViewBuild => {
+                self.view = View::Build;
+                self.sidebar = true;
+            }
+            Cmd::ToggleSidebar => {
+                self.sidebar = !self.sidebar;
+                // Typing goes on in the file, also when it was the tree that
+                // had the keyboard.
+                self.focus_editor = self.view != View::Build && !self.docs.is_empty();
+            }
+            Cmd::TogglePanel if self.panel.open => {
+                self.panel.open = false;
+                self.focus_editor = true;
+            }
+            Cmd::TogglePanel => {
+                // Whoever wants to see nothing at all gets a terminal instead.
+                let empty = self.output.started.is_none() && self.panel.terminals.is_empty();
+                if empty { self.new_terminal(None) } else { self.panel.show(self.panel.slot) }
+            }
+            Cmd::NewTerminal => self.new_terminal(None),
             Cmd::ToggleAllFiles => self.all_files = !self.all_files,
             Cmd::Refresh => {
                 self.servers.failed.clear();
@@ -1139,6 +1418,16 @@ impl App {
             Cmd::Complete => self.ask_completions(),
             Cmd::AddFile => self.about_target(Dialog::include),
             Cmd::AddDependency => self.about_target(|_, l| Dialog::add_dep(l)),
+            Cmd::AddPackage => {
+                let of = |l: &Label| {
+                    let ws = self.ws.as_ref()?;
+                    Some((ws.registry(ws.target(l)?.1)?.clone(), Some(l.clone())))
+                };
+                match self.current_target().as_ref().and_then(of) {
+                    Some((from, to)) => self.dialog = Some(Dialog::add_package(from, to)),
+                    None => self.fail("No template says where this project gets packages from"),
+                }
+            }
             Cmd::EditBuildFile => {
                 if let Some(l) = self.current_target() {
                     self.act(Act::EditBuildFile(l));
@@ -1146,17 +1435,52 @@ impl App {
             }
             Cmd::BuildProject => self.build_current(Verb::Build),
             Cmd::TestProject => self.build_current(Verb::Test),
-            Cmd::RunProject => self.build_current(Verb::Run),
+            Cmd::RunProject => self.launch_current(How::Run),
+            Cmd::WatchMemory => self.launch_current(How::Memory),
+            Cmd::DebugProject => match self.running.debug.as_mut().filter(|d| !d.session.ended()) {
+                Some(d) => d.session.go(),
+                None => self.launch_current(How::Debug),
+            },
+            Cmd::StepOver => self.step(Step::Over),
+            Cmd::StepInto => self.step(Step::Into),
+            Cmd::StepOut => self.step(Step::Out),
+            Cmd::Pause => {
+                if let Some(d) = &mut self.running.debug {
+                    d.session.pause();
+                }
+            }
+            Cmd::ToggleBreakpoint => {
+                if let Some(d) = self.docs.get(self.active)
+                    && let Some(p) = d.path.clone()
+                {
+                    let line = d.buffer.line_of(d.cursor) as u32;
+                    self.toggle_breakpoint(&p, line);
+                }
+            }
+            Cmd::ShowPerformance => match self.running.perf {
+                Some(_) => self.panel.show(Slot::Performance),
+                None => self.say("Run a program first. This shows what it costs"),
+            },
             Cmd::BuildAll => self.build(Verb::Build, vec![]),
             Cmd::TestAll => self.build(Verb::Test, vec![]),
+            Cmd::StopBuild if !self.busy() => {
+                if !self.stop_program() {
+                    self.say("Nothing is running");
+                }
+            }
             Cmd::StopBuild => {
+                self.running.after = None;
                 if let Some(j) = &mut self.job {
                     j.stop();
+                }
+                if let Some(f) = &self.fetch {
+                    f.stop.store(true, Ordering::Relaxed);
                 }
             }
             Cmd::FormatBuildFiles => {
                 let files = |ws: &Workspace| {
-                    ws.projects.iter().map(|p| p.build_file.clone()).collect::<Vec<_>>()
+                    let ours = ws.projects.iter().filter(|p| p.packages.is_none());
+                    ours.map(|p| p.build_file.clone()).collect::<Vec<_>>()
                 };
                 self.try_run(|ws| {
                     let mut plan = ops::format(ws, &files(ws))?;
@@ -1192,9 +1516,24 @@ impl App {
         }
     }
 
-    fn build_current(&mut self, verb: Verb) {
+    /// The program that Run and Debug are about.
+    pub fn program_to_run(&self) -> Option<Label> {
+        // In a library that nothing around it runs, it is about the last one.
+        let last = || self.running.last.clone().filter(|l| self.target(l).is_some());
+        self.fitting(Verb::Run).or_else(last)
+    }
+
+    fn launch_current(&mut self, how: How) {
+        match self.program_to_run() {
+            Some(l) => self.launch(how, l),
+            None if self.ws.is_none() => self.fail("Open a workspace first"),
+            None => self.fail("Which program? Right-click one and pick Run"),
+        }
+    }
+
+    fn fitting(&self, verb: Verb) -> Option<Label> {
         use skedit_core::template::Kind;
-        let Some(ws) = &self.ws else { return self.fail("Open a workspace first") };
+        let ws = self.ws.as_ref()?;
         let want = match verb {
             Verb::Build => None,
             Verb::Test => Some(Kind::Test),
@@ -1209,12 +1548,14 @@ impl App {
             near.map(|t| t.label.clone())
         });
         // With one program around, "run" is not ambiguous.
-        let mut all = ws.targets().filter(|(_, t)| fits(t)).map(|(_, t)| t.label.clone());
-        let label = label.or_else(|| all.next().filter(|_| all.next().is_none()));
-        drop(all);
-        match label {
+        let mut all = ws.shown().filter(|(_, t)| fits(t)).map(|(_, t)| t.label.clone());
+        label.or_else(|| all.next().filter(|_| all.next().is_none()))
+    }
+
+    fn build_current(&mut self, verb: Verb) {
+        match self.fitting(verb) {
             Some(l) => self.build(verb, vec![l]),
-            None if verb == Verb::Run => self.fail("Which program? Right-click one and pick Run"),
+            None if self.ws.is_none() => self.fail("Open a workspace first"),
             None => self.fail(format!("There is nothing to {} here", verb.name())),
         }
     }

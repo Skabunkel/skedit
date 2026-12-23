@@ -299,7 +299,7 @@ fn everything_we_generate_builds() {
 #[test]
 fn a_workspace_inside_another_is_left_alone() {
     let mut w = world(None);
-    w.write(".buckconfig", "[cells]\n  root = .\n  mine = cells/mine\n");
+    w.write(".buckconfig", "[cells]\n  root = .\n  toolchains = toolchains\n  mine = cells/mine\n");
     w.write("a/BUCK", "cxx_library(name = \"a\")\n");
     w.write("vendor/other/.buckconfig", "");
     w.write("vendor/other/b/BUCK", "cxx_library(name = \"b\")\n");

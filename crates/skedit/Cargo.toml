@@ -18,3 +18,5 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "wayland",
     "x11",
 ] }
+alacritty_terminal = { version = "0.26.0", default-features = false }
+polling = "3.12.0"

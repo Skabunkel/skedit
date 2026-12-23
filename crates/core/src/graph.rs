@@ -24,7 +24,7 @@ impl Graph {
     /// Everything `focus` reaches or is reached by, or the whole workspace.
     pub fn new(ws: &Workspace, focus: Option<&Label>) -> Graph {
         let mut deps: BTreeMap<&Label, Vec<&Label>> = ws
-            .targets()
+            .shown()
             .map(|(_, t)| (&t.label, t.deps.iter().map(|d| &d.label).collect()))
             .collect();
         if let Some(f) = focus {

@@ -143,15 +143,43 @@ file, whatever that is called there.
 | `name`, `exts`, `filenames` | Which files these are. |
 | `indent` | What Tab inserts. |
 | `lsp` | The command that starts a language server. |
+| `lsp_install` | The command that installs it. Only shown to people when the server won't start, never run. |
 | `lsp_options` | Sent to it as `initializationOptions`. |
-| `lsp_project` | `compile_commands` or `rust_project`. skedit writes that file from the build files, so the server understands the project without a build. |
+| `lsp_project` | `compile_commands` or `rust-project`. skedit writes that file from the build files, so the server understands the project without a build. |
 | `lsp_flags` | Extra compiler flags for `compile_commands`. |
+| `debuggers` | Commands that start a debugger that speaks the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) on stdin and stdout. The first one that is installed is used. `{{tty}}` is a terminal for the program. A debugger without it is asked to use `runInTerminal`. |
+| `stop_in` | Functions to always stop in, such as the one every panic goes through. |
 | `formatter` | A command that reads stdin and writes stdout. |
 | `line_comment`, `block_comment`, `nested_comments` | `"//"`, `["/*", "*/"]`, `True`. |
 | `strings`, `long_strings`, `char_quote` | Quotes, quotes that span lines, and whether `'x'` is a character. |
 | `keywords`, `types`, `constants` | Words to colour. |
 | `capitalized_types`, `bang_macros` | `Foo` is a type, `foo!` is a macro. |
 | `line_starts` | `{"#": "preproc"}`: colours a whole line by how it starts. |
+
+### `packages`: what other people made
+
+Optional. Lets people search a registry and depend on what they find, with
+"Add crate…" in the editor and `ske package` outside it. skedit runs these
+commands in `dir`; none of them go through a shell.
+
+| | |
+|---|---|
+| `name`, `label` | Where they come from and what one is called: `crates.io`, `crate`. |
+| `dir` | The folder, from the root, that holds the list and the generated build file. skedit treats that build file as not made by hand and won't edit it. |
+| `manifest` | The list, in that folder: `Cargo.toml`. |
+| `files` | A folder in the template to start `dir` with, the first time. |
+| `engine` | `buck2` or `bazel`, if it works with only one. |
+| `search` | Prints lines like `name = "1.0"  # what it is`. Gets `{{text}}`. Runs in the root. |
+| `add` | Gets `{{package}}` (`name` or `name@version`), `{{name}}`, `{{version}}` and `{{features}}`. |
+| `remove`, `update` | `remove` gets `{{name}}`. |
+| `metadata` | Prints what `cargo metadata` prints. Tells skedit versions, and rust-analyzer where the source is. |
+| `sync` | Writes the build file. Every package people can use needs a public target with its name. |
+| `build_scripts` | Files to write for packages that have a build script, unless they exist: path to text, with `{{name}}`. |
+| `install` | How to get these programs: program to command. Only shown to people, never run. |
+
+An argument is left out when something in it was not given, so
+`"--features={{features}}"` is only there when there are features. If any step
+fails, all files go back to what they were.
 
 ## Things that get filled in
 

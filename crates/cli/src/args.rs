@@ -8,12 +8,13 @@ pub struct Args {
 }
 
 /// Flags that take a value, by short and long name.
-const VALUED: [(&str, &str); 5] = [
+const VALUED: [(&str, &str); 6] = [
     ("-t", "--template"),
     ("-p", "--project"),
     ("-c", "--category"),
     ("-N", "--name"),
     ("-d", "--dep"),
+    ("-F", "--features"),
 ];
 const SWITCHES: [(&str, &str); 8] = [
     ("-n", "--dry-run"),
