@@ -124,6 +124,10 @@ pub struct Packages {
     pub engine: Option<Engine>,
     // Commands. All but `search` run in `dir`.
     pub search: Vec<String>,
+    /// Prints what `cargo info` prints.
+    pub info: Vec<String>,
+    /// Where comments say what features are for: paths to a `Cargo.toml`.
+    pub described_in: Vec<String>,
     pub add: Vec<String>,
     pub remove: Vec<String>,
     pub update: Vec<String>,
@@ -477,6 +481,8 @@ impl Template {
                         files: a.need("files")?.into(),
                         engine: a.engine()?,
                         search: a.strs("search")?,
+                        info: a.strs("info")?,
+                        described_in: a.strs("described_in")?,
                         add: a.strs("add")?,
                         remove: a.strs("remove")?,
                         update: a.strs("update")?,

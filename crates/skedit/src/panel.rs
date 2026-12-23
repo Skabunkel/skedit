@@ -6,7 +6,7 @@ use crate::icons::{self, Icon};
 use crate::terminal::{self, Block, Screen, Spec, Terminal};
 use crate::theme;
 use crate::widgets::{self, MenuItem, item, menu_line};
-use crate::{debug, keys, output, perf};
+use crate::{debug, keys, launch, output, perf};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -143,10 +143,17 @@ impl App {
         }
     }
 
+    pub fn browse(&mut self, url: &str) {
+        match launch::browse(url) {
+            Ok(()) => self.say(format!("Opened {url}")),
+            Err(e) => self.fail(e),
+        }
+    }
+
     /// Opens what a word in a terminal is about.
     pub fn follow(&mut self, word: &str, dir: Option<&Path>) {
         if word.starts_with("http://") || word.starts_with("https://") {
-            return self.ctx.open_url(egui::OpenUrl::new_tab(word));
+            return self.browse(word);
         }
         let root = self.ws.as_ref().map(|w| w.root.clone());
         let dirs: Vec<&Path> = dir.into_iter().chain(root.as_deref()).collect();

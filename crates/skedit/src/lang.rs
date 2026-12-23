@@ -4,7 +4,7 @@ use crate::doc::Doc;
 use eframe::egui::Context;
 use skedit_core::json::Json;
 use skedit_core::lsp::{Client, Diagnostic, Event};
-use skedit_core::template::{Language, Template, fill};
+use skedit_core::template::{Language, Packages, Template, fill};
 use skedit_core::workspace::Workspace;
 use skedit_core::{export, lsp, packages};
 use std::collections::{HashMap, HashSet};
@@ -94,23 +94,31 @@ impl Servers {
     /// clone. The server can start without them.
     fn learn(&mut self, ctx: &Context, ws: &Workspace, lang: &Language) {
         let owns = |t: &&Template| t.languages.iter().any(|l| l.name == lang.name);
-        let Some(from) = ws.templates.all.iter().find(owns).and_then(|t| t.packages.clone()) else {
-            return;
-        };
+        if let Some(from) = ws.templates.all.iter().find(owns).and_then(|t| t.packages.as_ref()) {
+            self.learn_from(ctx, ws, from);
+        }
+    }
+
+    /// The same, for one list. Nothing happens when we know all there is.
+    pub fn learn_from(&mut self, ctx: &Context, ws: &Workspace, from: &Packages) {
         if self.learning.is_some() {
             return;
         }
-        if let Some(what) = packages::unknown(ws, &from)
+        if let Some(what) = packages::unknown(ws, from)
             && self.asked.insert(what)
         {
             let (tx, rx) = channel();
-            let (ws, ctx) = (ws.clone(), ctx.clone());
+            let (ws, ctx, from) = (ws.clone(), ctx.clone(), from.clone());
             self.learning = Some(rx);
             std::thread::spawn(move || {
                 let _ = tx.send(packages::learn(&ws, &from).is_ok());
                 ctx.request_repaint();
             });
         }
+    }
+
+    pub fn is_learning(&self) -> bool {
+        self.learning.is_some()
     }
 
     /// True once, when there is news about packages.

@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use skedit_core::export;
+use skedit_core::info;
 use skedit_core::json::Json;
 use skedit_core::ops;
 use skedit_core::packages::{self, Change};
@@ -18,15 +19,23 @@ use std::sync::{Arc, Once};
 /// `noisy` has a build script, and `broken` is more than the last step can take.
 const TOOL: &str = r##"
 case $1 in
-add) echo "Adding $2" >&2; echo "$2 = \"1\"" >> Cargo.toml; echo "$3" > last-features ;;
+add) echo "Adding $2" >&2; echo "$2 = \"1\"" >> Cargo.toml; echo "$3 $4" > last-features ;;
+info)
+    [ "$2" = nothing ] && { echo 'error: could not find it' >&2; exit 101; }
+    printf 'one #tag\nDoes one thing.\nversion: 1.2.3 (latest 2.0.0)\nlicense: MIT\nrepository: https://example.org/one\n'
+    printf 'features:\n +default = [std]\n  libc    = [dep:libc]\n  std     = []\n' ;;
 remove) grep -v "^$2 = " Cargo.toml > new; mv new Cargo.toml ;;
 metadata)
-    names=$(sed -n 's/^\([a-z]*\) = "1"$/\1/p' Cargo.toml)
-    p='{"id":"top","name":"third-party","version":"0.0.0","targets":[],"dependencies":[]}'
-    n=''; d=''
+    names=$(sed -nE 's/^([a-z]+) = ("1"|\{ v.*)$/\1/p' Cargo.toml)
+    w=''; n=''; d=''
+    for i in $names; do
+        f=$(sed -n "s/^$i = .*features = \\[\\(.*\\)\\].*/\\1/p" Cargo.toml)
+        w="$w,{\"name\":\"$i\",\"features\":[$f]}"
+    done
+    p="{\"id\":\"top\",\"name\":\"third-party\",\"version\":\"0.0.0\",\"targets\":[],\"dependencies\":[${w#,}]}"
     for i in $names; do
         s=''; [ $i = noisy ] && s=',{"kind":["custom-build"],"name":"build","src_path":"/r/build.rs"}'
-        p="$p,{\"id\":\"$i\",\"name\":\"$i\",\"version\":\"1.2.3\",\"manifest_path\":\"/r/$i/Cargo.toml\",\"targets\":[{\"kind\":[\"lib\"],\"name\":\"$i\",\"src_path\":\"/r/$i/lib.rs\",\"edition\":\"2021\"}$s]}"
+        p="$p,{\"id\":\"$i\",\"name\":\"$i\",\"version\":\"1.2.3\",\"repository\":\"https://example.org/$i\",\"manifest_path\":\"/r/$i/Cargo.toml\",\"targets\":[{\"kind\":[\"lib\"],\"name\":\"$i\",\"src_path\":\"/r/$i/lib.rs\",\"edition\":\"2021\"}$s]}"
         n="$n,{\"id\":\"$i\",\"features\":[],\"deps\":[]}"
         d="$d,{\"name\":\"$i\",\"pkg\":\"$i\",\"dep_kinds\":[{\"kind\":null}]}"
     done
@@ -34,7 +43,7 @@ metadata)
 sync)
     echo 'load("@prelude//rust:cargo_package.bzl", "cargo")' > BUCK
     grep -q '^broken' Cargo.toml && { echo 'error: cannot do broken' >&2; exit 1; }
-    for i in $(sed -n 's/^\([a-z]*\) = "1"$/\1/p' Cargo.toml); do
+    for i in $(sed -nE 's/^([a-z]+) = ("1"|\{ v.*)$/\1/p' Cargo.toml); do
         printf 'alias(\n    name = "%s",\n    actual = ":%s-1",\n    visibility = ["PUBLIC"],\n)\n' $i $i >> BUCK
         printf 'cargo.rust_library(\n    name = "%s-1",\n    srcs = [":%s-1.crate"],\n    visibility = [],\n)\n' $i $i >> BUCK
     done ;;
@@ -78,7 +87,11 @@ fn world() -> World {
         let tool = tool.display().to_string();
         ["sh", &tool].iter().chain(args).map(|s| s.to_string()).collect::<Vec<_>>()
     };
-    p.add = cmd(&["add", "{{name}}", "{{features}}"]);
+    p.add = cmd(&["add", "{{name}}", "{{features}}", "{{defaults}}"]);
+    p.info = cmd(&["info", "{{package}}"]);
+    let source = root.join("source/registry/{{name}}-{{version}}");
+    p.described_in =
+        vec![source.join("Cargo.toml.orig").display().to_string().replace("registry", "*")];
     p.remove = cmd(&["remove", "{{name}}"]);
     p.metadata = cmd(&["metadata"]);
     p.sync = cmd(&["sync"]);
@@ -100,6 +113,8 @@ fn add(name: &str, to: Option<&str>) -> Change {
         name: name.into(),
         version: String::new(),
         features: String::new(),
+        without: vec![],
+        defaults: None,
         to: to.map(label),
     }
 }
@@ -295,4 +310,76 @@ fn only_rust_has_packages() {
     assert_eq!(app.kind, Kind::Binary);
     assert_eq!(w.ws.registry(app).unwrap().name, "crates.io");
     assert_eq!(w.ws.registries().count(), 1);
+}
+
+#[test]
+fn features_and_links_are_known() {
+    let mut w = world();
+    let source = w.root.join("source/registry/one-1.2.3");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("Cargo.toml.orig"), "[features]\n# Use the system.\nstd = []\n").unwrap();
+    let ask = |w: &World, name: &str| info::ask(&w.from, &w.ws.root, name, "");
+    let i = ask(&w, "one").unwrap();
+    assert_eq!((&*i.version, &*i.links[0].url), ("1.2.3", "https://example.org/one"));
+    let all: Vec<_> = i.features.iter().map(|f| (&*f.name, &*f.about)).collect();
+    assert_eq!(all, [("default", ""), ("std", "Use the system."), ("libc", "")]);
+    assert_eq!(ask(&w, "nothing").unwrap_err(), "sh: could not find it");
+    assert!(ask(&w, "--help").is_err());
+
+    // Once it is here, nobody has to ask for the links.
+    let mut what = add("one", Some("//apps/app:app"));
+    if let Change::Add { features, defaults, .. } = &mut what {
+        *features = "std".into();
+        *defaults = Some(false);
+    }
+    w.change(what).unwrap();
+    let last = fs::read_to_string(w.ws.root.join("third-party/rust/last-features")).unwrap();
+    assert_eq!(last.trim(), "std no-default");
+    let known = &w.ws.known[&label("//third-party/rust:one")];
+    assert_eq!(known.links[0].url, "https://example.org/one");
+}
+
+#[test]
+fn features_can_be_turned_off() {
+    let mut w = world();
+    w.change(add("one", Some("//apps/app:app"))).unwrap();
+    let list = w.ws.root.join("third-party/rust/Cargo.toml");
+    let write = |features: &str| {
+        let text = fs::read_to_string(&list).unwrap();
+        let old = text.lines().find(|l| l.starts_with("one = ")).unwrap();
+        fs::write(&list, text.replace(old, &format!("one = {{ version = \"1\"{features} }}")))
+            .unwrap();
+        fs::read_to_string(&list).unwrap()
+    };
+    let without = |gone: &[&str]| {
+        let mut what = add("one", Some("//apps/app:app"));
+        if let Change::Add { without, .. } = &mut what {
+            *without = gone.iter().map(|g| g.to_string()).collect();
+        }
+        what
+    };
+    let wanted = write(", features = [\"b\"]");
+    write(", features = [\"a\", \"b\"]");
+    w.change(Change::Sync).unwrap();
+    let it = label("//third-party/rust:one");
+    assert_eq!(w.ws.known[&it].asked, ["a", "b", "default"]);
+
+    assert_eq!(w.change(without(&["a"])).unwrap(), "Changed the features of one 1.2.3");
+    assert_eq!(fs::read_to_string(&list).unwrap(), wanted);
+    assert_eq!(w.ws.known[&it].asked, ["b", "default"]);
+    assert_eq!(w.deps("//apps/app:app"), ["//third-party/rust:one"]);
+
+    // Nothing is half done when it cannot be.
+    let before = w.files();
+    let e = w.change(without(&["b", "zzz"])).unwrap_err();
+    assert_eq!(e, "zzz is not on in one");
+    assert!(w.files() == before);
+
+    // Written in a way only cargo understands.
+    let text = fs::read_to_string(&list).unwrap();
+    fs::write(&list, text.replace("[dependencies]", "[ 'dependencies' ]\n[unclosed")).unwrap();
+    let before = w.files();
+    let e = w.change(without(&["b"])).unwrap_err();
+    assert!(e.contains("third-party/rust/Cargo.toml"), "{e}");
+    assert!(w.files() == before);
 }

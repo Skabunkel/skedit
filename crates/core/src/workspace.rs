@@ -134,8 +134,8 @@ pub struct Workspace {
     pub build_files: Vec<String>,
     cells: Vec<(String, String)>,
     ignored: Vec<String>,
-    /// Versions of packages from elsewhere, where known.
-    pub versions: HashMap<Label, String>,
+    /// About packages from elsewhere, where known.
+    pub known: HashMap<Label, packages::Known>,
 }
 
 /// A path as build files write it.
@@ -164,7 +164,7 @@ impl Workspace {
             build_files: engine.default_build_files(),
             cells: vec![],
             ignored: vec![],
-            versions: HashMap::new(),
+            known: HashMap::new(),
         };
         ws.reload();
         ws
@@ -185,8 +185,8 @@ impl Workspace {
         let found = self.walk(if self.buildable { usize::MAX } else { 5000 });
         self.projects = found.iter().filter_map(|(d, f)| self.read_project(d, f)).collect();
         self.projects.sort_by(|a, b| a.dir.cmp(&b.dir));
-        let known: Vec<_> = self.registries().flat_map(|r| packages::versions(self, r)).collect();
-        self.versions = known.into_iter().collect();
+        let known: Vec<_> = self.registries().flat_map(|r| packages::listed(self, r)).collect();
+        self.known = known.into_iter().collect();
     }
 
     /// The places packages can come from here, used or not.

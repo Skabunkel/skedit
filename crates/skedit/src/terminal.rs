@@ -693,6 +693,24 @@ fn pump(
             s.tidy(before);
             ctx.request_repaint();
         }
+        let ended = pty.next_child_event().map(|ChildEvent::Exited(s)| s.and_then(|s| s.code()));
+        // Not for ever: someone may be waiting to press Ctrl+C.
+        for _ in 0..if ended.is_some() { 1000 } else { 8 } {
+            match pty.reader().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    screen.lock().feed(&mut parser, &mut scanner, &buf[..n]);
+                    ctx.request_repaint();
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // Also what Linux says when the other end hangs up.
+                Err(_) => break,
+            }
+        }
+        if let Some(code) = ended {
+            break code;
+        }
+        // After reading: what was read can be a question, and the answer is in here.
         loop {
             match rx.try_recv() {
                 Ok(Msg::Input(b)) => out.extend(b),
@@ -711,23 +729,6 @@ fn pump(
                 }
                 Err(TryRecvError::Empty) => break,
             }
-        }
-        let ended = pty.next_child_event().map(|ChildEvent::Exited(s)| s.and_then(|s| s.code()));
-        // Not for ever: someone may be waiting to press Ctrl+C.
-        for _ in 0..if ended.is_some() { 1000 } else { 8 } {
-            match pty.reader().read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    screen.lock().feed(&mut parser, &mut scanner, &buf[..n]);
-                    ctx.request_repaint();
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // Also what Linux says when the other end hangs up.
-                Err(_) => break,
-            }
-        }
-        if let Some(code) = ended {
-            break code;
         }
         while !out.is_empty() {
             match pty.writer().write(&out) {
@@ -987,5 +988,23 @@ mod tests {
         let hit = file_at("src/main.rs:12:5", &[dir]).unwrap();
         assert_eq!(hit, (dir.join("src/main.rs"), 12, 5));
         assert_eq!(file_at("src/nope.rs:1", &[dir]), None);
+    }
+
+    /// fish asks what the terminal can do and waits for the answer. Nothing else
+    /// happens until it has one, so there is nothing else to send that along with.
+    #[cfg(unix)]
+    #[test]
+    fn questions_are_answered_right_away() {
+        let ask = "stty -echo -icanon min 0 time 50; printf '\\033[c'; \
+                   test -n \"$(dd bs=16 count=1 2>/dev/null)\"";
+        let program = ["sh", "-c", ask].map(String::from).to_vec();
+        let spec = Spec { program: Some(program), dir: None, env: vec![] };
+        let t = Terminal::start(1, spec, &[], (80, 24), &Context::default()).unwrap();
+        let begin = Instant::now();
+        while t.screen.lock().ended.is_none() && begin.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(t.screen.lock().ended, Some(Some(0)));
+        assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
     }
 }

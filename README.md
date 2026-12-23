@@ -49,8 +49,14 @@ Crates come from crates.io and are built by buck2. This needs `cargo` and
 
 ```bash
 cargo install --locked --git https://github.com/facebookincubator/reindeer reindeer
+ske package info serde                               # links, and what its features do
 ske package add hello serde -F derive                # in the editor: right-click a project, "Add crate…"
+ske package off serde derive                         # turn a feature off again
 ```
+
+In the editor you tick the features you want, and see which others come with them. Crates you have already are under
+`crates.io` in the project view: right-click one for its features, repository and documentation. Untick a feature to turn
+it off. If it stays on, another crate needs it, and it says which.
 
 In the editor, right-click things. Build files are out of sight in the project view, but "Edit build file" is right there.
 `Ctrl+E` hides the sidebar, `Ctrl+Shift+P` finds every command.

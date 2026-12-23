@@ -126,7 +126,13 @@ packages(
     files = "packages",
     engine = "buck2",
     search = ["cargo", "search", "--limit", "20", "{{text}}"],
-    add = ["cargo", "add", "{{package}}", "--features={{features}}"],
+    info = ["cargo", "info", "--verbose", "--color=never", "{{package}}"],
+    # Asking cargo about a crate also puts its source here.
+    described_in = [
+        "$CARGO_HOME/registry/src/*/{{name}}-{{version}}/Cargo.toml.orig",
+        "~/.cargo/registry/src/*/{{name}}-{{version}}/Cargo.toml.orig",
+    ],
+    add = ["cargo", "add", "{{package}}", "--{{defaults}}-features", "--features={{features}}"],
     remove = ["cargo", "remove", "{{name}}"],
     update = ["cargo", "update"],
     metadata = ["cargo", "metadata", "--format-version=1"],

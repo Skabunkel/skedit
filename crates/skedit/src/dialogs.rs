@@ -12,12 +12,14 @@ use eframe::egui::{
     Margin, Modal, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
     pos2, vec2,
 };
+use skedit_core::info::{self, Feature, Info, Link};
 use skedit_core::ops::{self, Plan};
-use skedit_core::packages::{self, Change, Found};
+use skedit_core::packages::{self, Change, Found, Known};
 use skedit_core::recent::{self, Recent};
 use skedit_core::template::{self, Kind, Packages, Template};
 use skedit_core::workspace::{Label, Workspace, has_ext, join};
 use skedit_core::{dirs, engine::Engine};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -359,6 +361,8 @@ pub struct AddTemplate {
 
 pub struct AddPackage {
     from: Packages,
+    /// The package that is here already, when it was opened for that.
+    about: Option<String>,
     to: Option<Label>,
     text: String,
     changed: Instant,
@@ -369,9 +373,35 @@ pub struct AddPackage {
     error: String,
     picked: Option<String>,
     version: String,
+    /// Typed, for when there is no list to tick them in.
     features: String,
+    details: Details,
+    /// Did we see to it that we know what is on the list?
+    learned: bool,
     /// A program that is not there, and how to get it.
     missing: Option<(String, String)>,
+}
+
+/// What the package that is picked has to offer.
+#[derive(Default)]
+struct Details {
+    /// The name and version this is about.
+    of: (String, String),
+    /// When the version changed last.
+    changed: Option<Instant>,
+    working: Option<Receiver<Result<Info, String>>>,
+    info: Option<Result<Info, String>>,
+    /// The features people ticked.
+    on: Vec<String>,
+    /// For a package that is here already.
+    here: Option<Known>,
+    /// It is here, and we could not find out what is on.
+    unsure: bool,
+    /// For news about everything that is here.
+    waiting: bool,
+    /// Who else uses it here.
+    shared: Vec<Label>,
+    filter: String,
 }
 
 impl Browser {
@@ -585,6 +615,7 @@ impl Dialog {
         Dialog::AddPackage(Box::new(AddPackage {
             missing: packages::missing(&from).map(own),
             from,
+            about: None,
             to,
             text: String::new(),
             changed: Instant::now(),
@@ -595,7 +626,23 @@ impl Dialog {
             picked: None,
             version: String::new(),
             features: String::new(),
+            details: Details::default(),
+            learned: false,
         }))
+    }
+
+    /// For a package that is here already: its features.
+    pub fn package(from: Packages, l: &Label, app: &App) -> Dialog {
+        let mut d = Dialog::add_package(from, None);
+        if let Dialog::AddPackage(a) = &mut d {
+            a.text.clone_from(&l.name);
+            a.picked = Some(l.name.clone());
+            a.about = Some(l.name.clone());
+            // The one project that uses it is the one this is about.
+            let users = app.ws.as_ref().map(|ws| ws.dependents(l)).unwrap_or_default();
+            a.to = if let [one] = &users[..] { Some(one.label.clone()) } else { None };
+        }
+        d
     }
 
     pub fn rename(app: &App, path: PathBuf) -> Dialog {
@@ -662,6 +709,10 @@ impl Dialog {
             }
             Dialog::AddDep { from, .. } => {
                 ("Add dependency".into(), format!("What does {from} need?"))
+            }
+            Dialog::AddPackage(a) if a.about.is_some() => {
+                let name = a.about.as_deref().unwrap_or_default();
+                (format!("Features of {name}"), format!("From {}", a.from.name))
             }
             Dialog::AddPackage(a) => {
                 (format!("Add {}", a.from.label), format!("From {}, built with yours", a.from.name))
@@ -1167,6 +1218,101 @@ impl AddPackage {
             }
             return !cancel;
         }
+        if !std::mem::replace(&mut self.learned, true) {
+            acts.push(Act::Learn(Box::new(self.from.clone())));
+            ui.ctx().request_repaint();
+        }
+        let wide = !self.from.info.is_empty() && ui.available_width() > 700.0;
+        let room = (ui.ctx().content_rect().height() - 380.0).clamp(130.0, 400.0);
+        let mut name = None;
+        if wide {
+            let all = ui.available_width();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let column = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
+                    let size = vec2(width, room + 190.0);
+                    let look = eframe::egui::UiBuilder::new()
+                        .id_salt(width.to_bits())
+                        .max_rect(Rect::from_min_size(ui.cursor().min, size))
+                        .layout(Layout::top_down(Align::Min));
+                    ui.scope_builder(look, |ui| {
+                        ui.set_min_size(size);
+                        ui.set_max_width(width);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        add(ui);
+                    });
+                };
+                column(ui, all * 0.42 - 10.0, &mut |ui| {
+                    name = self.pick(ui, ws, room);
+                    label(ui, "Version");
+                    field(ui, "version", &mut self.version, "newest", false);
+                });
+                ui.add_space(20.0);
+                // What we know of this one can be old news.
+                match name.as_deref() {
+                    Some(_) if app.servers.is_learning() => self.details.wait(),
+                    name => self.look_up(ui.ctx(), ws, name),
+                }
+                column(ui, all * 0.58 - 10.0, &mut |ui| self.details(ui, acts));
+            });
+        } else {
+            name = self.pick(ui, ws, room.min(250.0));
+            ui.columns(2, |c| {
+                label(&mut c[0], "Version");
+                field(&mut c[0], "version", &mut self.version, "newest", false);
+                label(&mut c[1], "Features");
+                field(&mut c[1], "features", &mut self.features, "the usual ones", false);
+            });
+        }
+        let d = &self.details;
+        let listed = matches!(d.info, Some(Ok(_)));
+        let (features, without, defaults) = if listed {
+            // Of one that is here, only what is different.
+            let before = d.here.as_ref().map_or(&[][..], |k| &k.asked);
+            let not_in = |all: &[String], other: &[String]| -> Vec<String> {
+                let new = all.iter().filter(|f| *f != info::DEFAULT && !other.contains(f));
+                new.cloned().collect()
+            };
+            let usual = |all: &[String]| all.iter().any(|f| f == info::DEFAULT);
+            let has = d.info.iter().flatten().any(|i| i.feature(info::DEFAULT).is_some());
+            let was = d.here.is_none() || usual(before);
+            let defaults = (has && usual(&d.on) != was).then_some(!was);
+            (not_in(&d.on, before).join(","), not_in(before, &d.on), defaults)
+        } else {
+            let all = self.features.split([',', ' ']).filter(|f| !f.is_empty());
+            (all.collect::<Vec<_>>().join(","), vec![], None)
+        };
+        let version = self.version.trim().to_string();
+        let uses = |to: &Label, n: &str| {
+            let it = packages::label(ws, &self.from, n);
+            ws.target(to).is_some_and(|(_, t)| t.deps.iter().any(|d| d.label == it))
+        };
+        // Here, and used by who it is for, or for nobody: then it is about features.
+        let settled = name
+            .as_ref()
+            .is_some_and(|n| d.here.is_some() && self.to.as_ref().is_none_or(|to| uses(to, n)));
+        let changes = !features.is_empty()
+            || !without.is_empty()
+            || defaults.is_some()
+            || !version.is_empty();
+        let go = match &name {
+            Some(n) if settled => format!("Change {n}"),
+            Some(n) => format!("Add {n}"),
+            None => "Add".into(),
+        };
+        let ready = name.is_some() && !app.busy() && (!settled || changes);
+        let (go, cancel) = buttons(ui, &go, ready);
+        if go && let Some(name) = name {
+            let to = self.to.clone();
+            let what = Change::Add { name, version, features, without, defaults, to };
+            acts.push(Act::Packages(Box::new(self.from.clone()), what));
+            return false;
+        }
+        !cancel
+    }
+
+    /// Who it is for, and what. Returns the name of what is picked.
+    fn pick(&mut self, ui: &mut Ui, ws: &Workspace, height: f32) -> Option<String> {
         label(ui, "For");
         let shown = self.to.as_ref().map_or("Nothing yet".into(), Label::to_string);
         ComboBox::from_id_salt("for").width(ui.available_width()).selected_text(shown).show_ui(
@@ -1220,7 +1366,7 @@ impl AddPackage {
             .filter(|l| fuzzy(&text.to_lowercase(), &l.name).is_some())
             .collect();
         ui.add_space(2.0);
-        list(ui, 250.0, |ui| {
+        list(ui, height, |ui| {
             let amber = theme::kind(Kind::Other);
             for l in &near {
                 let on = self.picked.as_ref() == Some(&l.name);
@@ -1251,29 +1397,268 @@ impl AddPackage {
         });
         // A name typed in full is as good as one picked.
         let exact = || self.found.iter().find(|f| f.name == text).map(|f| f.name.clone());
-        let name = self.picked.clone().or_else(exact);
-        ui.columns(2, |c| {
-            label(&mut c[0], "Version");
-            field(&mut c[0], "version", &mut self.version, "newest", false);
-            label(&mut c[1], "Features");
-            field(&mut c[1], "features", &mut self.features, "the usual ones", false);
-        });
-        let go = name.as_ref().map_or("Add".into(), |n| format!("Add {n}"));
-        let (go, cancel) = buttons(ui, &go, name.is_some() && !app.busy());
-        if go && let Some(name) = name {
-            let features: Vec<&str> =
-                self.features.split([',', ' ']).filter(|f| !f.is_empty()).collect();
-            let what = Change::Add {
-                name,
-                version: self.version.trim().into(),
-                features: features.join(","),
-                to: self.to.clone(),
-            };
-            acts.push(Act::Packages(Box::new(self.from.clone()), what));
-            return false;
-        }
-        !cancel
+        self.picked.clone().or_else(exact)
     }
+
+    /// Finds out about the package that is picked, unless that was done.
+    fn look_up(&mut self, ctx: &Context, ws: &Workspace, name: Option<&str>) {
+        let d = &mut self.details;
+        if let Some(r) = d.working.as_ref().and_then(|w| w.try_recv().ok()) {
+            d.working = None;
+            d.on = match (&r, &d.here) {
+                (_, Some(k)) => k.asked.clone(),
+                (Ok(i), _) if i.feature(info::DEFAULT).is_some() => vec![info::DEFAULT.into()],
+                _ => vec![],
+            };
+            d.info = Some(r);
+        }
+        let Some(name) = name else {
+            *d = Details::default();
+            return;
+        };
+        let it = packages::label(ws, &self.from, name);
+        let here = ws.known.get(&it);
+        let version = match self.version.trim() {
+            "" => here.map_or("", |k| k.version.as_str()),
+            v => v,
+        };
+        let unsure = here.is_none() && ws.target(&it).is_some();
+        let here = here.cloned().or_else(|| unsure.then(Known::default));
+        let same = d.of.0 == name && d.here == here;
+        if same && d.of.1 == version {
+            d.changed = None;
+            return;
+        }
+        // Someone is typing a version.
+        let pause = Duration::from_millis(500);
+        if same && d.changed.get_or_insert_with(Instant::now).elapsed() < pause {
+            ctx.request_repaint_after(pause);
+            return;
+        }
+        let (tx, rx) = channel();
+        *d = Details {
+            of: (name.into(), version.into()),
+            working: Some(rx),
+            here,
+            unsure,
+            shared: ws.dependents(&it).iter().map(|t| t.label.clone()).collect(),
+            ..Details::default()
+        };
+        let (from, root, ctx) = (self.from.clone(), ws.root.clone(), ctx.clone());
+        let (name, version) = d.of.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(info::ask(&from, &root, &name, &version));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The right half: where the package lives, and its features.
+    fn details(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let faint = |ui: &mut Ui, text: &str| {
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(text).color(theme::FAINT)));
+        };
+        let d = &mut self.details;
+        let i = match &d.info {
+            None if d.waiting => return faint(ui, "Asking what is on already…"),
+            None if d.working.is_some() => return faint(ui, &format!("Asking about {}…", d.of.0)),
+            None => return faint(ui, &format!("Pick a {} to see what it can do", self.from.label)),
+            Some(Err(e)) => {
+                ui.add_space(4.0);
+                ui.add(Text::new(RichText::new(e).color(theme::RED)).wrap());
+                label(ui, "Features");
+                field(ui, "features", &mut self.features, "the usual ones", false);
+                return;
+            }
+            Some(Ok(i)) => i,
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&i.name).font(theme::bold(16.0)).color(theme::TEXT));
+            let more = format!("{}  {}", i.version, i.license);
+            ui.add(
+                Text::new(RichText::new(more).font(theme::mono(11.5)).color(theme::TEXT3))
+                    .truncate(),
+            );
+        });
+        if !i.about.is_empty() {
+            let mut job = eframe::egui::text::LayoutJob::simple(
+                i.about.clone(),
+                theme::ui(13.0),
+                theme::TEXT2,
+                ui.available_width(),
+            );
+            job.wrap.max_rows = 3;
+            ui.add(Text::new(job)).on_hover_text(&i.about);
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for l in &i.links {
+                link_button(ui, l, acts);
+            }
+        });
+        ui.add_space(8.0);
+        if i.features.is_empty() {
+            ui.label(RichText::new("It has no features to choose from.").color(theme::TEXT3));
+            return;
+        }
+        let on = i.turned_on(&d.on);
+        // What is on whatever we do, and who wants that.
+        let mut others: HashMap<&str, &str> = HashMap::new();
+        for (feature, by) in d.here.iter().flat_map(|k| &k.others) {
+            for f in i.turned_on(std::slice::from_ref(feature)).into_keys() {
+                others.entry(f).or_insert(by);
+            }
+        }
+        // Nobody asks for these by name, and still they are on.
+        if let Some(k) = &d.here {
+            let ours = i.turned_on(&k.asked);
+            for f in k.features.iter().filter(|f| !ours.contains_key(f.as_str())) {
+                others.entry(f).or_insert("something else here");
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Features").size(12.5).color(theme::TEXT3));
+            let n = i
+                .features
+                .iter()
+                .filter(|f| [&on, &others].iter().any(|all| all.contains_key(f.name.as_str())));
+            let text = format!("{} of {} on", n.count(), i.features.len());
+            ui.label(RichText::new(text).font(theme::mono(11.0)).color(theme::FAINT));
+        });
+        let shared: Vec<String> = d
+            .shared
+            .iter()
+            .filter(|l| Some(*l) != self.to.as_ref())
+            .map(Label::to_string)
+            .collect();
+        if d.unsure {
+            let text = "Could not find out which of these are on now. You can only add some.";
+            ui.label(RichText::new(text).size(12.0).color(theme::AMBER));
+        }
+        if !shared.is_empty() {
+            let text =
+                format!("Also used by {}. Features are the same for all.", shared.join(", "));
+            let text = RichText::new(text).size(12.0).color(theme::AMBER);
+            ui.add(Text::new(text).truncate());
+        }
+        if i.features.len() > 10 {
+            field(ui, "filter", &mut d.filter, "Filter", false);
+        }
+        ui.add_space(2.0);
+        let words = d.filter.trim().to_lowercase();
+        let fits = |f: &&Feature| {
+            f.name.to_lowercase().contains(&words) || f.about.to_lowercase().contains(&words)
+        };
+        let mut flip = None;
+        let height = (ui.available_height() - 12.0).max(80.0);
+        list(ui, height, |ui| {
+            let mut plumbing = false;
+            for f in i.features.iter().filter(fits) {
+                if f.is_plumbing() && !plumbing {
+                    plumbing = true;
+                    ui.add_space(6.0);
+                    let text = RichText::new("  Packages it can use").size(11.5);
+                    ui.label(text.color(theme::FAINT));
+                    ui.add_space(2.0);
+                }
+                let state = match on.get(f.name.as_str()) {
+                    Some(by) if *by == f.name => Tick::On,
+                    Some(by) => Tick::By(by),
+                    None => others.get(f.name.as_str()).map_or(Tick::Off, |by| Tick::For(by)),
+                };
+                if feature_row(ui, i, f, state) {
+                    flip = Some(f.name.clone());
+                }
+            }
+        });
+        if let Some(f) = flip {
+            match d.on.iter().position(|o| *o == f) {
+                Some(at) => drop(d.on.remove(at)),
+                None => d.on.push(f),
+            }
+        }
+    }
+}
+
+impl Details {
+    fn wait(&mut self) {
+        *self = Details { waiting: true, ..Details::default() };
+    }
+}
+
+enum Tick<'a> {
+    Off,
+    On,
+    /// Another feature does that.
+    By(&'a str),
+    /// Another package in the workspace needs it.
+    For(&'a str),
+}
+
+/// Returns true when it is to be turned on or off.
+fn feature_row(ui: &mut Ui, i: &Info, f: &Feature, state: Tick) -> bool {
+    let height = if f.about.is_empty() { 26.0 } else { 43.0 };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    // There can be thousands.
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 5, theme::HOVER);
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let y = rect.top() + 13.0;
+    let b = Rect::from_center_size(pos2(rect.left() + 15.0, y), vec2(15.0, 15.0));
+    let (fill, line, tick) = match state {
+        Tick::Off => (theme::WINDOW, theme::BORDER_STRONG, None),
+        Tick::On => (theme::CORAL, theme::CORAL, Some(theme::WINDOW)),
+        Tick::By(_) => (theme::CORAL_DIM, theme::CORAL_DIM, Some(theme::CORAL)),
+        Tick::For(_) => (theme::HOVER, theme::HOVER, Some(theme::OLIVE)),
+    };
+    ui.painter().rect(b, 4, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+    if let Some(c) = tick {
+        icons::paint(ui.painter(), icons::CHECK, b.center(), 11.0, c);
+    }
+    let (x, right) = (rect.left() + 32.0, rect.right() - 8.0);
+    let color = if matches!(state, Tick::Off) { theme::TEXT2 } else { theme::TEXT };
+    let name = widgets::fit(ui, &f.name, theme::mono(12.5), color, right - x);
+    let width = name.size().x;
+    ui.painter().galley(pos2(x, y - name.size().y / 2.0), name, color);
+    let effect = f.effect(i);
+    let side = match state {
+        Tick::By(by) => format!("on with {by}"),
+        Tick::For(by) => format!("needed by {by}"),
+        _ => effect.clone(),
+    };
+    let side = widgets::fit(ui, &side, theme::ui(11.5), theme::FAINT, right - x - width - 12.0);
+    ui.painter().galley(pos2(x + width + 12.0, y - side.size().y / 2.0), side, theme::FAINT);
+    if !f.about.is_empty() {
+        let line = f.about.replace('\n', " ");
+        let about = widgets::fit(ui, &line, theme::ui(12.0), theme::TEXT3, right - x);
+        ui.painter().galley(pos2(x, rect.top() + 22.0), about, theme::TEXT3);
+    }
+    let all: Vec<&str> = [&*f.about, &*effect].into_iter().filter(|t| !t.is_empty()).collect();
+    let r = if all.is_empty() { r } else { r.on_hover_text(all.join("\n\n")) };
+    r.clicked()
+}
+
+/// Opens a page. Right-click to copy where that is.
+fn link_button(ui: &mut Ui, l: &Link, acts: &mut Vec<Act>) {
+    let text = RichText::new(format!("      {}", l.label)).size(12.5);
+    let r = ui.add(Button::new(text).min_size(vec2(0.0, 26.0)));
+    let at = pos2(r.rect.left() + 15.0, r.rect.center().y);
+    icons::paint(ui.painter(), icons::EXTERNAL, at, 12.0, theme::TEXT3);
+    let r = r.on_hover_text(&l.url).on_hover_cursor(CursorIcon::PointingHand);
+    if r.clicked() {
+        acts.push(Act::Browse(l.url.clone()));
+    }
+    r.context_menu(|ui| {
+        if widgets::item(ui, widgets::MenuItem::new(icons::COPY, "Copy link")) {
+            acts.push(Act::Copy(l.url.clone()));
+        }
+    });
 }
 
 impl NewFile {
@@ -1594,6 +1979,7 @@ pub fn show(ctx: &Context, app: &mut App, acts: &mut Vec<Act>) {
     let (title, sub) = d.title();
     let width: f32 = match &d {
         Dialog::NewProject(_) | Dialog::NewWorkspace(_) => 680.0,
+        Dialog::AddPackage(a) if a.missing.is_none() && !a.from.info.is_empty() => 920.0,
         Dialog::Unsaved { .. } | Dialog::Conflict { .. } | Dialog::EndProgram { .. } => 440.0,
         Dialog::DebugInfo { .. } | Dialog::Condition { .. } => 440.0,
         _ => 540.0,

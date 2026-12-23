@@ -166,11 +166,13 @@ commands in `dir`; none of them go through a shell.
 |---|---|
 | `name`, `label` | Where they come from and what one is called: `crates.io`, `crate`. |
 | `dir` | The folder, from the root, that holds the list and the generated build file. skedit treats that build file as not made by hand and won't edit it. |
-| `manifest` | The list, in that folder: `Cargo.toml`. |
+| `manifest` | The list, in that folder: `Cargo.toml`. Cargo has no command to turn a feature off, so skedit takes it out of `features = […]` in here itself and leaves the rest of the file alone. |
 | `files` | A folder in the template to start `dir` with, the first time. |
 | `engine` | `buck2` or `bazel`, if it works with only one. |
 | `search` | Prints lines like `name = "1.0"  # what it is`. Gets `{{text}}`. Runs in the root. |
-| `add` | Gets `{{package}}` (`name` or `name@version`), `{{name}}`, `{{version}}` and `{{features}}`. |
+| `info` | Prints what `cargo info` prints: links and features. Gets what `add` gets. Runs in `dir`, or in the root before there is one. |
+| `described_in` | Where the package's own `Cargo.toml` is after `info`, for the comments on its features. A list; the first file that exists is read. Can start with `~` or `$VARIABLE`, and have `*` for a folder. Gets `{{name}}` and `{{version}}`. |
+| `add` | Gets `{{package}}` (`name` or `name@version`), `{{name}}`, `{{version}}`, `{{features}}`, and `{{defaults}}`, which is `default` or `no-default` when people want to change that. Also runs for a package that is on the list, to turn on more features. |
 | `remove`, `update` | `remove` gets `{{name}}`. |
 | `metadata` | Prints what `cargo metadata` prints. Tells skedit versions, and rust-analyzer where the source is. |
 | `sync` | Writes the build file. Every package people can use needs a public target with its name. |

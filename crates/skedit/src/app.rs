@@ -89,6 +89,10 @@ pub enum Act {
     /// Adds or removes one.
     Breakpoint(PathBuf, u32),
     Watch(String),
+    /// Finds out what is on a list of packages, unless we know.
+    Learn(Box<Packages>),
+    /// Opens a page in the browser.
+    Browse(String),
     /// Runs what a terminal ran once more.
     Restart(u64),
     /// Opens what a word in a terminal is about. The folder is where it was said.
@@ -822,6 +826,9 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         self.output = OutputPanel {
             title: match &what {
+                Change::Add { name, .. } if packages::is_change(&ws, &from, &what) => {
+                    format!("Changing the features of {name}")
+                }
                 Change::Add { name, .. } => format!("Adding {name} from {}", from.name),
                 Change::Remove { name } => format!("Removing {name}"),
                 Change::Update => format!("Updating everything from {}", from.name),
@@ -1265,6 +1272,12 @@ impl App {
             }
             Act::Launch(how, l) => self.launch(how, l),
             Act::Breakpoint(p, line) => self.toggle_breakpoint(&p, line),
+            Act::Browse(url) => self.browse(&url),
+            Act::Learn(from) => {
+                if let Some(ws) = &self.ws {
+                    self.servers.learn_from(&self.ctx, ws, &from);
+                }
+            }
             Act::Watch(w) => {
                 if !self.running.watches.contains(&w) {
                     self.running.watches.push(w);

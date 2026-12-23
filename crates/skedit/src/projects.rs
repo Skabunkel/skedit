@@ -369,10 +369,31 @@ fn add_package(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
     }
 }
 
+/// The pages a package has on the web.
+fn links(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
+    let known = app.ws.as_ref().and_then(|ws| ws.known.get(l));
+    for link in known.iter().flat_map(|k| &k.links) {
+        let text = format!("Open {}", link.label.to_lowercase());
+        if item(ui, MenuItem::new(icons::EXTERNAL, &text)) {
+            acts.push(Act::Browse(link.url.clone()));
+        }
+    }
+}
+
 /// What can be done to a package from elsewhere.
 fn package_menu(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
     let from = |ws: &Workspace| ws.packages_in(ws.target(l)?.0).cloned();
     let Some(from) = app.ws.as_ref().and_then(from) else { return };
+    if !from.info.is_empty() {
+        if item(ui, MenuItem::new(icons::PACKAGE, "Features…")) {
+            acts.push(Act::Dialog(Dialog::package(from.clone(), l, app)));
+        }
+        links(ui, app, l, acts);
+        if app.ws.as_ref().is_some_and(|ws| !ws.known.contains_key(l)) {
+            acts.push(Act::Learn(Box::new(from.clone())));
+        }
+        menu_line(ui);
+    }
     if item(ui, MenuItem::new(icons::HAMMER, "Build")) {
         acts.push(Act::Build(Verb::Build, vec![l.clone()]));
     }
@@ -510,6 +531,7 @@ fn menu(ui: &mut Ui, app: &App, node: &Node, acts: &mut Vec<Act>) {
             if item(ui, MenuItem::new(icons::KANBAN, "Go to project").enabled(known)) {
                 acts.push(Act::Select(to.clone()));
             }
+            links(ui, app, to, acts);
             if item(ui, MenuItem::new(icons::FILE_TEXT, "Copy label")) {
                 acts.push(Act::Copy(to.to_string()));
             }

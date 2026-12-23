@@ -8,7 +8,9 @@
 
 use crate::build::{Output, read_lines};
 use crate::export;
+use crate::info::{self, Link};
 use crate::json::{Json, obj};
+use crate::manifest;
 use crate::ops::{self, write_atomic};
 use crate::template::{Packages, fill, ident};
 use crate::workspace::{Label, Workspace};
@@ -34,13 +36,47 @@ pub struct Found {
 #[derive(Clone, Debug)]
 pub enum Change {
     /// Without a version, the newest. Without `to`, nothing uses it yet.
-    Add { name: String, version: String, features: String, to: Option<Label> },
+    /// Also changes one that is here: `features` go on and `without` goes off.
+    /// `defaults` is about the features that are on unless someone objects. None
+    /// leaves that as it is.
+    Add {
+        name: String,
+        version: String,
+        features: String,
+        without: Vec<String>,
+        defaults: Option<bool>,
+        to: Option<Label>,
+    },
     /// Also takes it out of everything that depends on it.
     Remove { name: String },
     /// Moves everything to the newest version its list allows.
     Update,
     /// Only writes the build file again.
     Sync,
+}
+
+/// What is known about a package on the list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Known {
+    pub version: String,
+    /// All that are on, whoever asked for them.
+    pub features: Vec<String>,
+    /// The ones the list asks for.
+    pub asked: Vec<String>,
+    /// What other packages ask for, with their names.
+    pub others: Vec<(String, String)>,
+    pub links: Vec<Link>,
+}
+
+impl Known {
+    /// Who has this feature on, other than the list. None when it is off.
+    pub fn needed_by(&self, feature: &str) -> Option<&str> {
+        if !self.features.iter().any(|f| f == feature) {
+            return None;
+        }
+        let who = self.others.iter().find(|(f, _)| f == feature);
+        Some(who.map_or("something else", |(_, by)| by))
+    }
 }
 
 /// The program a change needs that is not there, and how to get it.
@@ -66,15 +102,15 @@ fn arguments(command: &[String], vars: &[(&str, &str)]) -> Vec<String> {
 }
 
 /// Runs programs in one folder, passing on what they say.
-struct Runner<'a> {
-    dir: &'a Path,
-    stop: &'a AtomicBool,
-    say: &'a mut dyn FnMut(String),
+pub(crate) struct Runner<'a> {
+    pub dir: &'a Path,
+    pub stop: &'a AtomicBool,
+    pub say: &'a mut dyn FnMut(String),
 }
 
 impl Runner<'_> {
     /// Returns standard output if `quiet`, and says it line by line if not.
-    fn run(&mut self, command: &[String], vars: &[(&str, &str)], quiet: bool) -> Res<String> {
+    pub fn run(&mut self, command: &[String], vars: &[(&str, &str)], quiet: bool) -> Res<String> {
         let args = arguments(command, vars);
         let Some((program, rest)) = args.split_first() else { return Ok(String::new()) };
         (self.say)(format!("> {}", args.join(" ")));
@@ -254,9 +290,10 @@ fn attempt(
 ) -> Res<String> {
     let dir = ws.root.join(&from.dir);
     // Already here, and good as it is: nothing to download.
-    if let Change::Add { name, version, features, to: Some(to) } = what
+    if let Change::Add { name, version, features, without, defaults: None, to: Some(to) } = what
         && version.is_empty()
         && features.is_empty()
+        && without.is_empty()
         && ws.target(&label(ws, from, name)).is_some()
     {
         return use_it(ws, from, name, to, undo);
@@ -272,10 +309,30 @@ fn attempt(
             }
         }
     }
+    let changed = is_change(ws, from, what);
+    if let Change::Add { name, .. } = what
+        && changed
+        && unknown(ws, from).is_none()
+        && let Some(k) = ws.known.get(&label(ws, from, name))
+        && let Some(f) = goes(what).find(|f| !k.asked.iter().any(|a| a == f))
+    {
+        return Err(match k.needed_by(f) {
+            Some(by) => format!("{f} is on in {name} because {by} needs it"),
+            None => format!("{f} is not on in {name}"),
+        });
+    }
     set_up(ws, from, undo, say)?;
     let mut runner = Runner { dir: &dir, stop, say };
     match what {
-        Change::Add { name, version, features, .. } => {
+        Change::Add { name, version, features, without, defaults, .. } => {
+            if !without.is_empty() {
+                let path = dir.join(&from.manifest);
+                let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let text = manifest::take_out(&text, name, without)
+                    .ok_or_else(|| by_hand(ws, from, name))?;
+                write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+                (runner.say)(format!("Turned off {} in {name}", without.join(", ")));
+            }
             let package =
                 if version.is_empty() { name.clone() } else { format!("{name}@{version}") };
             let vars = [
@@ -283,8 +340,19 @@ fn attempt(
                 ("name", name),
                 ("version", version),
                 ("features", features),
+                (
+                    "defaults",
+                    match defaults {
+                        None => "",
+                        Some(true) => "default",
+                        Some(false) => "no-default",
+                    },
+                ),
             ];
-            runner.run(&from.add, &vars, false)?;
+            let more = !version.is_empty() || !features.is_empty() || defaults.is_some();
+            if more || without.is_empty() {
+                runner.run(&from.add, &vars, false)?;
+            }
         }
         Change::Remove { name } => {
             runner.run(&from.remove, &[("name", name)], false)?;
@@ -296,6 +364,12 @@ fn attempt(
     }
     if !from.metadata.is_empty() {
         let all = Json::parse(&runner.run(&from.metadata, &[], true)?)?;
+        // Did that do what it had to? If not, everything goes back.
+        if let Change::Add { name, without, .. } = what
+            && asked(&all, name).iter().any(|f| without.contains(f))
+        {
+            return Err(by_hand(ws, from, name));
+        }
         for name in with_build_script(&all) {
             for (file, text) in &from.build_scripts {
                 let path = dir.join(fill(file, &[("name", name)]));
@@ -317,7 +391,18 @@ fn attempt(
                 let by = from.sync.first().map_or("the last step", String::as_str);
                 return Err(format!("{by} made no rule for {name}. Its output may say why"));
             }
+            let it = label(ws, from, name);
+            let uses = |to: &Label| {
+                ws.target(to).is_some_and(|(_, t)| t.deps.iter().any(|d| d.label == it))
+            };
             match to {
+                to if changed && to.as_ref().is_none_or(uses) => {
+                    let known = ws.known.get(&it);
+                    let still =
+                        |f| Some(format!(". {f} stays on: {} needs it", known?.needed_by(f)?));
+                    let still: String = goes(what).filter_map(still).collect();
+                    Ok(format!("Changed the features of {}{still}", titled(ws, from, name)))
+                }
                 Some(to) => use_it(ws, from, name, to, undo),
                 None => Ok(format!("{} is ready to be used", titled(ws, from, name))),
             }
@@ -343,9 +428,30 @@ fn attempt(
     }
 }
 
+/// Is this about features of a package that is here already?
+pub fn is_change(ws: &Workspace, from: &Packages, what: &Change) -> bool {
+    let Change::Add { name, features, without, defaults, .. } = what else { return false };
+    let any = !features.is_empty() || !without.is_empty() || defaults.is_some();
+    any && ws.target(&label(ws, from, name)).is_some()
+}
+
+/// The features someone wants to turn off.
+fn goes(what: &Change) -> impl Iterator<Item = &str> {
+    let (without, usual) = match what {
+        Change::Add { without, defaults, .. } => (&without[..], *defaults == Some(false)),
+        _ => (&[][..], false),
+    };
+    without.iter().map(String::as_str).chain(usual.then_some(info::DEFAULT))
+}
+
+fn by_hand(ws: &Workspace, from: &Packages, name: &str) -> String {
+    let at = ws.relative(&ws.root.join(&from.dir).join(&from.manifest));
+    format!("Cannot turn that off for {name} the way it is written in {at}. Edit that by hand")
+}
+
 fn titled(ws: &Workspace, from: &Packages, name: &str) -> String {
-    match ws.versions.get(&label(ws, from, name)) {
-        Some(v) => format!("{name} {v}"),
+    match ws.known.get(&label(ws, from, name)) {
+        Some(k) => format!("{name} {}", k.version),
         None => name.to_string(),
     }
 }
@@ -422,6 +528,31 @@ fn with_build_script(all: &Json) -> Vec<&str> {
     names
 }
 
+/// What the list itself says about its packages.
+fn wishes(all: &Json) -> &[Json] {
+    let root = all.path("resolve/root").str().unwrap_or_default();
+    let listed = all.get("packages").arr().iter().find(|p| p.get("id").str() == Some(root));
+    listed.map_or(&[], |p| p.get("dependencies").arr())
+}
+
+/// The features one entry in a list of dependencies asks for.
+fn features_in(d: &Json) -> Vec<String> {
+    let usual = d.get("uses_default_features") != &Json::Bool(false);
+    let more = d.get("features").arr().iter().filter_map(Json::str);
+    usual.then_some(info::DEFAULT).into_iter().chain(more).map(String::from).collect()
+}
+
+/// The features the list asks for. `name` is what the list calls the package.
+fn asked(all: &Json, name: &str) -> Vec<String> {
+    let called = |d: &&Json| d.get("rename").str().or(d.get("name").str()) == Some(name);
+    // Not those for building and testing.
+    let ours = wishes(all).iter().filter(|d| d.get("kind").is_null()).filter(called);
+    let mut out: Vec<String> = ours.flat_map(features_in).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Boils the metadata down to what we show, and what rust-analyzer needs.
 fn digest(all: &Json) -> Json {
     let library = |p: &Json| {
@@ -461,19 +592,42 @@ fn digest(all: &Json) -> Json {
             ("macro", kinds(lib).any(|k| k == "proc-macro").into()),
             ("features", features.unwrap_or(Json::Arr(vec![]))),
             ("deps", Json::Arr(deps.collect())),
+            ("repository", p.get("repository").clone()),
+            ("documentation", p.get("documentation").clone()),
+            ("homepage", p.get("homepage").clone()),
         ])
     });
     // The build file calls a package what the list calls it.
     let root = all.path("resolve/root").str().unwrap_or_default();
-    let listed = all.get("packages").arr().iter().find(|p| p.get("id").str() == Some(root));
-    let listed = listed.map_or(&[][..], |p| p.get("dependencies").arr());
+    // Who else asks package `i` for features.
+    let others = |i: usize| -> Vec<Json> {
+        let it = packages[i].0.get("name");
+        let of = |(p, _): &(&Json, Json)| -> Vec<Json> {
+            if !needs(&id(p)).iter().any(|(_, n)| *n == i) {
+                return vec![];
+            }
+            let about = p.get("dependencies").arr().iter();
+            let about = about.filter(|d| d.get("name") == it && d.get("kind").is_null());
+            let all = about.flat_map(features_in);
+            all.map(|f| Json::Arr(vec![f.into(), p.get("name").clone()])).collect()
+        };
+        packages.iter().flat_map(of).collect()
+    };
     let direct = needs(root).into_iter().map(|(called, i)| {
-        let renamed = listed
+        let renamed = wishes(all)
             .iter()
             .filter_map(|d| d.get("rename").str())
             .find(|r| ident(r) == called)
             .map(Json::from);
-        Json::Arr(vec![renamed.unwrap_or_else(|| packages[i].0.get("name").clone()), i.into()])
+        let name = renamed.unwrap_or_else(|| packages[i].0.get("name").clone());
+        let asked = asked(all, name.str().unwrap_or_default());
+        let asked = asked.into_iter().map(Json::from).collect();
+        obj([
+            ("name", name),
+            ("package", i.into()),
+            ("asked", Json::Arr(asked)),
+            ("others", Json::Arr(others(i))),
+        ])
     });
     obj([("direct", Json::Arr(direct.collect())), ("packages", Json::Arr(entries.collect()))])
 }
@@ -488,7 +642,8 @@ fn stamp(ws: &Workspace, from: &Packages) -> String {
     files.retain(|f| !ws.is_build_file(f));
     files.sort();
     let bytes = files.iter().filter_map(|f| fs::read(f).ok()).flatten();
-    format!("{:016x}", export::hash(bytes))
+    // The number is for when we remember more than we used to.
+    format!("3-{:016x}", export::hash(bytes))
 }
 
 fn remember(ws: &Workspace, from: &Packages, all: &Json) -> Res<()> {
@@ -504,14 +659,29 @@ pub(crate) fn known(ws: &Workspace, from: &Packages) -> Json {
     Json::parse(&text).map(|j| j.get("known").clone()).unwrap_or(crate::json::NULL)
 }
 
-/// The versions of everything on the list.
-pub(crate) fn versions(ws: &Workspace, from: &Packages) -> Vec<(Label, String)> {
+/// The same for everything on the list, ready for use.
+pub(crate) fn listed(ws: &Workspace, from: &Packages) -> Vec<(Label, Known)> {
     let known = known(ws, from);
     let all = known.get("packages").arr();
     let one = |d: &Json| {
-        let [name, i] = d.arr() else { return None };
-        let version = all.get(i.num()? as usize)?.get("version").str()?;
-        Some((label(ws, from, name.str()?), version.to_string()))
+        let p = all.get(d.get("package").num()? as usize)?;
+        let version = p.get("version").str()?.to_string();
+        let features = p.get("features").arr().iter().filter_map(Json::str);
+        let links = ["repository", "documentation", "homepage"];
+        let links = links.iter().filter_map(|k| info::link(k, p.get(k).str()?));
+        let asked = d.get("asked").arr().iter().filter_map(Json::str);
+        let others = d.get("others").arr().iter().filter_map(|o| match o.arr() {
+            [f, by] => Some((f.str()?.to_string(), by.str()?.to_string())),
+            _ => None,
+        });
+        let known = Known {
+            version,
+            features: features.map(String::from).collect(),
+            asked: asked.map(String::from).collect(),
+            others: others.collect(),
+            links: links.collect(),
+        };
+        Some((label(ws, from, d.get("name").str()?), known))
     };
     known.get("direct").arr().iter().filter_map(one).collect()
 }
@@ -545,8 +715,8 @@ pub fn list<'a>(ws: &'a Workspace, from: &'a Packages) -> impl Iterator<Item = &
 
 /// Shows a package's version, as well as we know it.
 pub fn version(ws: &Workspace, l: &Label) -> String {
-    if let Some(v) = ws.versions.get(l) {
-        return v.clone();
+    if let Some(k) = ws.known.get(l) {
+        return k.version.clone();
     }
     let actual = ws.target(l).and_then(|(_, t)| t.attrs.get("actual")?.first().cloned());
     let actual = actual.unwrap_or_default();
@@ -594,8 +764,8 @@ pub(crate) fn crates(
         ])
     });
     let ids = known.get("direct").arr().iter().filter_map(|d| {
-        let [name, i] = d.arr() else { return None };
-        Some((label(ws, from, name.str()?).to_string(), first + i.num()? as usize))
+        let i = d.get("package").num()? as usize;
+        Some((label(ws, from, d.get("name").str()?).to_string(), first + i))
     });
     (entries.collect(), ids.collect())
 }
@@ -615,6 +785,8 @@ mod tests {
         assert_eq!(all, ["cargo", "add", "a@1", "--features=x,y"]);
         let few = arguments(&add, &[("package", "a"), ("features", "")]);
         assert_eq!(few, ["cargo", "add", "a"]);
+        let plain = arguments(&strs(&["--{{defaults}}-features"]), &[("defaults", "no-default")]);
+        assert_eq!(plain, ["--no-default-features"]);
     }
 
     #[test]
@@ -639,7 +811,8 @@ mod tests {
         let all = Json::parse(
             r#"{"packages": [
               {"id": "top", "name": "third-party", "version": "0.0.0", "manifest_path": "/t/Cargo.toml",
-               "dependencies": [{"name": "my-lib", "rename": "their-lib"}, {"name": "mac", "rename": null}],
+               "dependencies": [{"name": "my-lib", "rename": "their-lib", "features": ["x"], "uses_default_features": false},
+                                {"name": "mac", "rename": null}, {"name": "mac", "kind": "build", "features": ["no"]}],
                "targets": [{"kind": ["bin"], "name": "top", "src_path": "/t/top/main.rs", "edition": "2024"}]},
               {"id": "lib", "name": "my-lib", "version": "1.2.3", "manifest_path": "/r/my-lib/Cargo.toml",
                "targets": [{"kind": ["custom-build"], "name": "build", "src_path": "/r/my-lib/build.rs", "edition": "2021"},
@@ -658,7 +831,11 @@ mod tests {
         assert_eq!(with_build_script(&all), ["my-lib"]);
         let d = digest(&all);
         // What is renamed goes by its new name, as in the build file.
-        assert_eq!(d.get("direct").to_string(), r#"[["their-lib",0],["mac",1]]"#);
+        let direct = d.get("direct").arr();
+        let name = |i: usize| (direct[i].get("name").str(), direct[i].get("package").num());
+        assert_eq!((name(0), name(1)), ((Some("their-lib"), Some(0.0)), (Some("mac"), Some(1.0))));
+        assert_eq!(direct[0].get("asked").to_string(), r#"["x"]"#);
+        assert_eq!(direct[1].get("asked").to_string(), r#"["default"]"#);
         let lib = &d.get("packages").arr()[0];
         assert_eq!(lib.get("root").str(), Some("/r/my-lib/src/lib.rs"));
         assert_eq!(lib.get("dir").str(), Some("/r/my-lib"));

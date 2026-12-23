@@ -330,6 +330,25 @@ pub fn launch(o: &Options) -> Result<Vec<Want>, ExitCode> {
     }
 }
 
+/// Opens a page in whatever browser people use.
+pub fn browse(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("{url} is not a web page"));
+    }
+    let (program, first) = match () {
+        // Not `start`: a shell would have ideas about the `&` in an address.
+        () if cfg!(windows) => ("rundll32", Some("url.dll,FileProtocolHandler")),
+        () if cfg!(target_os = "macos") => ("open", None),
+        () => ("xdg-open", None),
+    };
+    let mut c = Command::new(program);
+    c.args(first).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = c.spawn().map_err(|e| format!("Could not open {url}: {program}: {e}"))?;
+    // Someone has to hear that it is done.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

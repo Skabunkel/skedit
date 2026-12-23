@@ -16,7 +16,7 @@ const VALUED: [(&str, &str); 6] = [
     ("-d", "--dep"),
     ("-F", "--features"),
 ];
-const SWITCHES: [(&str, &str); 8] = [
+const SWITCHES: [(&str, &str); 9] = [
     ("-n", "--dry-run"),
     ("-f", "--force"),
     ("-h", "--help"),
@@ -25,6 +25,7 @@ const SWITCHES: [(&str, &str); 8] = [
     ("", "--check"),
     ("", "--all"),
     ("", "--empty"),
+    ("", "--no-default-features"),
 ];
 
 impl Args {

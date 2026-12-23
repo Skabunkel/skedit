@@ -4,6 +4,7 @@ mod args;
 
 use args::Args;
 use skedit_core::build::{self, Verb};
+use skedit_core::info;
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change};
 use skedit_core::template::{self, Kind, Template, Templates};
@@ -41,8 +42,10 @@ ske - manage buck2 and bazel projects
   ske dep ls <project> [--all]
 
   ske package search <text>                    Look on crates.io
-  ske package add <project> <name>[@version]... [-F features]
+  ske package info <name>[@version]            Its features, and links
+  ske package add <project> <name>[@version]... [-F features] [--no-default-features]
                                                Get a crate and let a project use it
+  ske package off <name> <feature>...          Turn features off
   ske package rm <name>... [--force]
   ske package ls | update | sync               sync writes the build rules again
 
@@ -417,6 +420,43 @@ impl Ctx {
                 }
                 return Ok(());
             }
+            ["info", name] => {
+                let (name, version) = name.split_once('@').unwrap_or((name, ""));
+                if packages::unknown(&ws, &from).is_some() && packages::learn(&ws, &from).is_ok() {
+                    ws.reload();
+                }
+                // Of one that is here already, the version that is here.
+                let here = ws.known.get(&packages::label(&ws, &from, name));
+                let version = match version {
+                    "" => here.map_or("", |k| k.version.as_str()),
+                    v => v,
+                };
+                let i = info::ask(&from, &ws.root, name, version)?;
+                say!("{} {}  {}\n{}\n", i.name, i.version, i.license, i.about);
+                i.links.iter().for_each(|l| say!("{:<14} {}", l.label, l.url));
+                let picked = match here {
+                    Some(k) => k.features.clone(),
+                    None => vec![info::DEFAULT.to_string()],
+                };
+                let on = i.turned_on(&picked);
+                if !i.features.is_empty() {
+                    let when = if here.is_some() { "on" } else { "on without asking" };
+                    say!("\nFeatures. The ones with * are {when}.");
+                }
+                let mut plumbing = false;
+                for f in &i.features {
+                    if f.is_plumbing() && !plumbing {
+                        plumbing = true;
+                        say!("\nPackages it can use:");
+                    }
+                    let mark = if on.contains_key(f.name.as_str()) { "*" } else { " " };
+                    let effect = f.effect(&i);
+                    let about = f.about.replace('\n', " ");
+                    let about = if about.is_empty() { &effect } else { &about };
+                    say!("{}", format!("{mark} {:<22} {about}", f.name).trim_end());
+                }
+                return Ok(());
+            }
             [] | ["ls"] => {
                 for l in packages::list(&ws, &from) {
                     let users: Vec<String> =
@@ -430,9 +470,29 @@ impl Ctx {
                 .map(|n| {
                     let (name, version) = n.split_once('@').unwrap_or((n, ""));
                     let (name, version) = (name.to_string(), version.to_string());
-                    Change::Add { name, version, features: features.clone(), to: to.clone() }
+                    let (features, to) = (features.clone(), to.clone());
+                    let defaults = self.args.has("--no-default-features").then_some(false);
+                    Change::Add { name, version, features, without: vec![], defaults, to }
                 })
                 .collect(),
+            ["off", name, gone @ ..] if !gone.is_empty() => {
+                if packages::unknown(&ws, &from).is_some() && packages::learn(&ws, &from).is_ok() {
+                    ws.reload();
+                }
+                if ws.target(&packages::label(&ws, &from, name)).is_none() {
+                    return Err(format!("{name} is not here"));
+                }
+                let usual = gone.contains(&info::DEFAULT);
+                let gone = gone.iter().filter(|f| **f != info::DEFAULT);
+                vec![Change::Add {
+                    name: name.to_string(),
+                    version: String::new(),
+                    features: String::new(),
+                    without: gone.map(|f| f.to_string()).collect(),
+                    defaults: usual.then_some(false),
+                    to: None,
+                }]
+            }
             ["rm", names @ ..] if !names.is_empty() => {
                 for n in names {
                     let users = ws.dependents(&packages::label(&ws, &from, n));
