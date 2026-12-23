@@ -1,6 +1,7 @@
 //! Talks to a real debugger, if there is one here.
 
 use skedit_core::dap::{Breakpoint, Breakpoints, Launch, Session, State, Step, Variable};
+use skedit_core::template::Templates;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -167,5 +168,36 @@ fn stops_when_told_and_says_what_is_wrong() {
     let mut l = launch(&dir, Breakpoints::new());
     l.adapter = vec!["no-such-debugger".into()];
     assert!(Session::start(l, || {}).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// gdb starts programs with the shell of whoever uses it. What that has in its
+/// settings is not for us to run, or to measure.
+#[test]
+fn the_shell_stays_out_of_it() {
+    if !cfg!(target_os = "linux") || !has("gdb", "--version") {
+        return eprintln!("skipped: needs gdb");
+    }
+    let dir = folder("shell");
+    let shell = dir.join("shell");
+    std::fs::write(&shell, "#!/bin/sh\n: > \"$0-was-used\"\nexec /bin/sh \"$@\"\n").unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&shell).status().unwrap().success());
+    let mut all = Templates::default();
+    all.load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/proj_templates"));
+    let ours = all.all.iter().flat_map(|t| &t.languages).flat_map(|l| &l.debuggers);
+    let ours: Vec<_> = ours.filter(|d| d[0].ends_with("gdb") && has(&d[0], "--version")).collect();
+    assert!(!ours.is_empty());
+    for d in ours {
+        let mut l = launch(&dir, Breakpoints::new());
+        l.adapter = d.iter().map(|a| a.replace("{{tty}}", "/dev/null")).collect();
+        l.program = "/bin/sh".into();
+        // It is still what the program gets to see.
+        l.args = vec!["-c".into(), "test \"$SHELL\" = \"$0\"".into(), shell.display().to_string()];
+        l.env = vec![("SHELL".into(), shell.display().to_string())];
+        let mut s = Session::start(l, || {}).unwrap();
+        until(&mut s, "end", Session::ended);
+        assert_eq!(s.state, State::Ended(Some(0)), "{d:?}: {:#?}", s.said);
+        assert!(!dir.join("shell-was-used").exists(), "{d:?}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -20,6 +20,9 @@ language(
     debuggers = [
         [
             "gdb", "-q", "-iex", "set inferior-tty {{tty}}",
+            # It starts programs with the user's shell. A plain one is faster, and
+            # does nothing of its own.
+            "-iex", "python import os; os.path.exists('/bin/sh') and os.environ.update(SHELL='/bin/sh')",
             # Step over what is in the standard library, not into it.
             "-iex", "skip -rfu ^std::", "-i", "dap",
         ],

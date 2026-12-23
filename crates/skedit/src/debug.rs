@@ -238,6 +238,14 @@ impl App {
         self.running.debug.as_ref().is_some_and(|d| !d.session.ended())
     }
 
+    /// Has time stand still for the charts when it does for the program.
+    pub fn hold_time(&mut self) {
+        let Some(p) = &mut self.running.perf else { return };
+        let debug = self.running.debug.as_ref().map(|d| &d.session);
+        let held = debug.filter(|s| s.stopped() && s.pid == Some(p.monitor.pid));
+        p.hold(held.map(|s| s.stops));
+    }
+
     pub fn poll_debugger(&mut self) {
         self.track_breakpoints();
         let Some(mut d) = self.running.debug.take() else { return };
@@ -330,6 +338,7 @@ impl App {
             }
         }
         self.running.debug = Some(d);
+        self.hold_time();
     }
 
     /// Ends what is running. False when nothing was.

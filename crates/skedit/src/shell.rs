@@ -108,6 +108,7 @@ impl App {
         for a in acts {
             self.act(a);
         }
+        self.hold_time();
     }
 
     fn shortcuts(&mut self, ctx: &Context, acts: &mut Vec<Act>) {

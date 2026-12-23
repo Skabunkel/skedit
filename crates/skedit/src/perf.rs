@@ -34,6 +34,8 @@ enum Sort {
 pub struct Perf {
     pub label: Label,
     pub monitor: Monitor,
+    /// Which stop of the debugger it is at. None when it runs.
+    held: Option<u64>,
     memory: Option<Memory>,
     sort: Sort,
     open: HashSet<Option<Spot>>,
@@ -58,7 +60,20 @@ impl Perf {
         let every = Duration::from_millis(500);
         let monitor = Monitor::start(pid, every, less, move || ctx.request_repaint());
         let memory = heap.map(|h| watch(h, &monitor, root, app));
-        Perf { label, monitor, memory, sort: Sort::Live, open: HashSet::new() }
+        Perf { label, monitor, held: None, memory, sort: Sort::Live, open: HashSet::new() }
+    }
+
+    /// Nothing changes while a debugger holds the program at `stop`.
+    pub fn hold(&mut self, stop: Option<u64>) {
+        if self.held == stop {
+            return;
+        }
+        // From one stop to the next, too fast for us to see it run.
+        if self.held.is_some() && stop.is_some() {
+            self.monitor.hold(false);
+        }
+        self.monitor.hold(stop.is_some());
+        self.held = stop;
     }
 
     pub fn over(&self) -> bool {
@@ -138,7 +153,11 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     widgets::bar(ui, 34.0, |ui| {
         ui.label(RichText::new("Performance").font(theme::bold(12.5)).color(theme::TEXT));
         ui.add_space(6.0);
-        let (text, color) = if over { ("ended", theme::TEXT3) } else { ("running", theme::CORAL) };
+        let (text, color) = match p.held {
+            _ if over => ("ended", theme::TEXT3),
+            Some(_) => ("paused", theme::AMBER),
+            None => ("running", theme::CORAL),
+        };
         widgets::chip(ui, text, color, true);
         ui.add_space(6.0);
         let l = samples.last().copied().unwrap_or_default();

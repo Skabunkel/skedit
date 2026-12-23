@@ -92,5 +92,7 @@ workspaces it makes have it from the start.
 Everything you run has a Performance tab next to it. With `Ctrl+Shift+F5` it also shows which lines asked for the
 memory that is in use now. That part is for Linux only, and for programs that use the `malloc` of the system.
 
+At a breakpoint the charts stand still with the program: they show the moment it stopped, and time goes on when you do.
+
 - [Templates](docs/templates.md): teach it another language, share it with others
 - [How it fits together](docs/inside.md)

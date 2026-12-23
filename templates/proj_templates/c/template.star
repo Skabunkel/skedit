@@ -18,7 +18,13 @@ language(
     formatter = ["clang-format", "--assume-filename={{file}}"],
     # The first one that starts is used.
     debuggers = [
-        ["gdb", "-q", "-iex", "set inferior-tty {{tty}}", "-i", "dap"],
+        [
+            "gdb", "-q", "-iex", "set inferior-tty {{tty}}",
+            # It starts programs with the user's shell. A plain one is faster, and
+            # does nothing of its own.
+            "-iex", "python import os; os.path.exists('/bin/sh') and os.environ.update(SHELL='/bin/sh')",
+            "-i", "dap",
+        ],
         ["lldb-dap"],
     ],
     line_comment = "//",

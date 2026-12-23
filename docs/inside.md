@@ -39,7 +39,8 @@ that by itself; `shells.rs` adds it to the others. A program that is debugged ge
 terminal of its own: a second `skedit --hold-terminal` keeps that open.
 
 **CPU and memory** (`core/src/monitor.rs`) come from the operating system, twice a
-second. For memory per line, `core/heap/heap.c` is loaded into the program. It writes
+second. When the debugger stops the program we look once more, and then not until it
+goes on; the time in between is not in the charts. For memory per line, `core/heap/heap.c` is loaded into the program. It writes
 down a sample of the allocations in a file that skedit reads along
 (`core/src/heap.rs`), so the numbers are estimates: good for what is large, and vague
 for what is small. `core/build.rs` compiles it, if there is a C compiler.

@@ -2,14 +2,14 @@
 //! started itself.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sample {
-    /// Seconds since the start.
+    /// Seconds since the start, without those it was held by a debugger.
     pub at: f32,
     /// 1.0 is one core, all of the time.
     pub cpu: f32,
@@ -38,11 +38,40 @@ pub struct Watched {
 pub struct Monitor {
     pub pid: u32,
     pub watched: Arc<Mutex<Watched>>,
-    stop: Arc<AtomicBool>,
+    /// Whether the program stands still, and since when. Gone means we can stop.
+    tell: Sender<(bool, Instant)>,
 }
 
 /// More than this and half are dropped, evenly.
 const MOST: usize = 4000;
+
+/// The system counts processor time in steps of 10 ms. Over less time than this
+/// it says nothing.
+const LEAST: Duration = Duration::from_millis(100);
+
+/// Goes on only while the program does.
+struct Clock {
+    before: Duration,
+    since: Option<Instant>,
+    /// What it said last.
+    said: Duration,
+}
+
+impl Clock {
+    fn now(&mut self) -> Duration {
+        self.said = self.before + self.since.map_or(Duration::ZERO, |s| s.elapsed());
+        self.said
+    }
+
+    fn hold(&mut self, still: bool, at: Instant) {
+        if let Some(s) = self.since.take() {
+            self.before += at.saturating_duration_since(s);
+            // Word of it can come late, when we have looked since. Never go back.
+            self.before = self.before.max(self.said);
+        }
+        self.since = (!still).then_some(at);
+    }
+}
 
 impl Monitor {
     /// Looks every now and then, until the program is gone. `less` tells how much of
@@ -54,43 +83,77 @@ impl Monitor {
         wake: impl Fn() + Send + 'static,
     ) -> Monitor {
         let watched = Arc::new(Mutex::new(Watched::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (theirs, stopped) = (watched.clone(), stop.clone());
+        let (tell, told) = channel();
+        let theirs = watched.clone();
         thread::spawn(move || {
             let begin = Instant::now();
-            let mut last: Option<(Instant, HashMap<u32, Duration>)> = None;
-            while !stopped.load(Ordering::Relaxed) {
-                let now = Instant::now();
+            let mut clock =
+                Clock { before: Duration::ZERO, since: Some(begin), said: Duration::ZERO };
+            // Processor time of each process when we last looked.
+            let mut old: Option<HashMap<u32, Duration>> = None;
+            // What was used since `from`, and the share that was the last time.
+            let (mut used, mut from, mut cpu) = (Duration::ZERO, Duration::ZERO, 0.0);
+            let mut wait = Duration::ZERO;
+            loop {
+                let still = clock.since.is_none();
+                let word = match still {
+                    true => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    false => told.recv_timeout(wait),
+                };
+                let goes_on = match word {
+                    Ok((s, _)) if s == still => continue,
+                    Ok((s, at)) => {
+                        clock.hold(s, at);
+                        !s
+                    }
+                    Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
                 let family = family(pid, &processes(pid));
+                let still = clock.since.is_none();
                 // Not for long: a program can also start itself once more.
-                if begin.elapsed() < Duration::from_secs(1) && family.first().is_some_and(is_copy) {
-                    thread::sleep(Duration::from_millis(5));
+                if !still
+                    && begin.elapsed() < Duration::from_secs(1)
+                    && family.first().is_some_and(is_copy)
+                {
+                    wait = Duration::from_millis(5);
                     continue;
                 }
                 let over = family.is_empty();
-                let mut sample = Sample { at: begin.elapsed().as_secs_f32(), ..Sample::default() };
+                let now = clock.now();
+                // Who was not there before started from nothing.
+                let new = |p: &Process| {
+                    let before = old.as_ref().and_then(|o| o.get(&p.id).copied());
+                    p.cpu.saturating_sub(before.unwrap_or_default())
+                };
+                // The first time there is nothing to compare with. And what others
+                // did while the program stood still does not count.
+                let first = old.is_none();
+                if first {
+                    from = now;
+                } else if !goes_on {
+                    used += family.iter().map(new).sum::<Duration>();
+                }
+                old = Some(family.iter().map(|p| (p.id, p.cpu)).collect());
+                if goes_on && !over {
+                    wait = every;
+                    continue;
+                }
+                if now - from >= LEAST {
+                    cpu = used.as_secs_f32() / (now - from).as_secs_f32();
+                    (used, from) = (Duration::ZERO, now);
+                }
+                let mut sample = Sample { at: now.as_secs_f32(), cpu, ..Sample::default() };
                 for p in &family {
                     sample.bytes += p.bytes;
                     sample.threads += p.threads;
                     sample.processes += 1;
                 }
                 sample.bytes = sample.bytes.saturating_sub(less());
-                // Who was not there before started from nothing.
-                let spent = |old: &HashMap<u32, Duration>| -> Duration {
-                    let new = |p: &Process| {
-                        p.cpu.saturating_sub(old.get(&p.id).copied().unwrap_or_default())
-                    };
-                    family.iter().map(new).sum()
-                };
-                if let Some((then, old)) = &last {
-                    let wall = (now - *then).as_secs_f32().max(0.001);
-                    sample.cpu = spent(old).as_secs_f32() / wall;
-                }
-                let first = last.is_none();
-                last = Some((now, family.iter().map(|p| (p.id, p.cpu)).collect()));
                 if let Ok(mut w) = theirs.lock() {
                     w.over = over;
-                    if !over && !first {
+                    // When it stands still there is no better one to come.
+                    if !over && (!first || still) {
                         w.samples.push(sample);
                     }
                     if w.samples.len() > MOST {
@@ -106,16 +169,17 @@ impl Monitor {
                     return;
                 }
                 // The first difference can come sooner.
-                thread::sleep(if first { every / 5 } else { every });
+                wait = if first { every / 5 } else { every };
             }
         });
-        Monitor { pid, watched, stop }
+        Monitor { pid, watched, tell }
     }
-}
 
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    /// Says that the program stands still, or goes on. It is looked at once more when
+    /// it stops, and then its time stands still too.
+    pub fn hold(&self, still: bool) {
+        // Nobody listens once the program is gone.
+        let _ = self.tell.send((still, Instant::now()));
     }
 }
 
@@ -325,5 +389,76 @@ mod tests {
         let most = w.samples.iter().map(|s| s.cpu).fold(0.0, f32::max);
         assert!(most > 0.6, "{:?}", w.samples);
         assert!(w.samples.iter().all(|s| s.bytes > 100_000));
+    }
+
+    #[test]
+    fn the_clock_never_goes_back() {
+        let begin = Instant::now() - Duration::from_secs(10);
+        let mut c = Clock { before: Duration::ZERO, since: Some(begin), said: Duration::ZERO };
+        let now = c.now();
+        // It stopped before we looked, and we hear of it after.
+        c.hold(true, begin + Duration::from_secs(9));
+        assert_eq!((c.now(), c.now()), (now, now));
+        let on = begin + Duration::from_secs(9);
+        c.hold(false, on);
+        c.hold(true, on + Duration::from_secs(2));
+        assert_eq!(c.now(), now + Duration::from_secs(2));
+    }
+
+    fn samples(m: &Monitor) -> Vec<Sample> {
+        m.watched.lock().unwrap().samples.clone()
+    }
+
+    fn at_least(m: &Monitor, n: usize) -> Vec<Sample> {
+        let start = Instant::now();
+        while samples(m).len() < n {
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", samples(m));
+            thread::sleep(Duration::from_millis(5));
+        }
+        samples(m)
+    }
+
+    /// Waits until nothing new came in for a while.
+    fn settled(m: &Monitor) -> Vec<Sample> {
+        let start = Instant::now();
+        loop {
+            let before = samples(m);
+            thread::sleep(Duration::from_millis(500));
+            if samples(m) == before {
+                return before;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "it goes on and on");
+        }
+    }
+
+    #[test]
+    fn time_stands_still_with_the_program() {
+        let m = Monitor::start(std::process::id(), Duration::from_millis(50), || 0, || {});
+        let before = at_least(&m, 3).len();
+        m.hold(true);
+        let held = settled(&m);
+        assert!(held.len() > before, "nothing of the moment it stopped");
+        // Gone and stopped again: a step in a debugger.
+        m.hold(false);
+        m.hold(true);
+        let step = settled(&m);
+        assert_eq!(step.len(), held.len() + 1);
+
+        let on = Instant::now();
+        m.hold(false);
+        let after = at_least(&m, step.len() + 2);
+        let went = after.last().unwrap().at - held.last().unwrap().at;
+        // Without the second or more that it stood still.
+        assert!(went > 0.0 && went <= on.elapsed().as_secs_f32() + 0.1, "{went} {after:?}");
+        assert!(after.is_sorted_by_key(|s| s.at), "{after:?}");
+    }
+
+    #[test]
+    fn held_before_the_first_look() {
+        let m = Monitor::start(std::process::id(), Duration::from_secs(9), || 0, || {});
+        m.hold(true);
+        at_least(&m, 1);
+        let all = settled(&m);
+        assert!(all.len() == 1 && all[0].bytes > 100_000, "{all:?}");
     }
 }
