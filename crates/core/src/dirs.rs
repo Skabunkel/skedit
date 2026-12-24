@@ -1,7 +1,7 @@
 //! Per-user locations. This is the only place that knows them.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Linux `~/.config/skedit`, macOS `~/Library/Application Support/skedit`,
 /// Windows `%APPDATA%\skedit`. `SKEDIT_CONFIG_DIR` overrides all of them.
@@ -59,10 +59,39 @@ pub fn expand(path: &str) -> PathBuf {
 }
 
 /// Shortens the home directory back to `~`, for showing to people.
-pub fn shorten(path: &std::path::Path) -> String {
+pub fn shorten(path: &Path) -> String {
     match home().and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    }
+}
+
+/// A path the way other programs like it. Real paths start with `\\?\` on
+/// Windows, and shells trip over that.
+pub fn plain(path: &Path) -> PathBuf {
+    let text = path.to_str().unwrap_or_default();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}").into();
+    }
+    match text.strip_prefix(r"\\?\") {
+        // Without a drive letter it would mean something else.
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => path.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_paths() {
+        let plain = |p: &str| plain(Path::new(p)).to_string_lossy().into_owned();
+        assert_eq!(plain(r"\\?\C:\a\b"), r"C:\a\b");
+        assert_eq!(plain(r"\\?\UNC\server\share\a"), r"\\server\share\a");
+        for same in [r"C:\a", r"\\server\share", r"\\?\Volume{1}\a", "/home/a", ""] {
+            assert_eq!(plain(same), same);
+        }
     }
 }

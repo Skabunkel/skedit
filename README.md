@@ -67,8 +67,7 @@ takes it. For git: `git config --global core.editor "skedit --wait"`.
 ### Terminal
 
 `Ctrl+J` shows the panel, `Ctrl+Shift+J` opens a terminal in it. Its tab lists the commands you ran; click one to go
-there. Point at a command to copy it or its output. This works in fish, bash and zsh. It should in
-PowerShell, but nobody has tried yet. `Ctrl`+click opens
+there. Point at a command to copy it or its output. This works in fish, bash, zsh and PowerShell. `Ctrl`+click opens
 `main.rs:12` in the editor. `shell` in the settings picks another shell.
 
 ### Debugging

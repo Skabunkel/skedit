@@ -83,6 +83,9 @@ $global:__skeditPrompt = $function:prompt
 $global:__skeditRan = $false
 function global:prompt {
     $ok = $?
+    # What is not set yet is an error in a strict profile. When this function fails,
+    # PowerShell shows `PS>` and we never hear that a command is done.
+    Set-StrictMode -Off
     $code = $global:LASTEXITCODE
     $e = [char]27
     $a = [char]7
@@ -93,9 +96,12 @@ function global:prompt {
         $global:__skeditRan = $false
     }
     if ($PWD.Provider.Name -eq 'FileSystem') {
-        $out += "$e]7;$(([uri]$PWD.ProviderPath).AbsoluteUri)$a"
+        # Not every path can be one: `\\?\C:\` cannot.
+        $uri = $PWD.ProviderPath -as [uri]
+        if ($uri -and $uri.IsAbsoluteUri) { $out += "$e]7;$($uri.AbsoluteUri)$a" }
     }
-    $out += "$e]133;A$a$(& $global:__skeditPrompt)$e]133;B$a"
+    $text = try { "$(& $global:__skeditPrompt)" } catch { 'PS>' }
+    $out += "$e]133;A$a$text$e]133;B$a"
     $global:LASTEXITCODE = $code
     $out
 }

@@ -17,8 +17,8 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use eframe::egui::Context;
 use polling::{Event as PollEvent, Events, PollMode, Poller};
-use skedit_core::lsp;
 use skedit_core::workspace::Label;
+use skedit_core::{dirs, lsp};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -540,9 +540,10 @@ impl Terminal {
         ]);
         env.extend(spec.env.iter().cloned());
         let (name, args) = program.split_first().ok_or("nothing to run")?;
+        let dir = spec.dir.as_deref().map(dirs::plain);
         let options = tty::Options {
             shell: Some(tty::Shell::new(name.clone(), args.to_vec())),
-            working_directory: spec.dir.clone().filter(|d| d.is_dir()),
+            working_directory: dir.clone().filter(|d| d.is_dir()),
             drain_on_exit: true,
             env: env.into_iter().collect(),
             #[cfg(windows)]
@@ -561,7 +562,7 @@ impl Terminal {
             Proxy { tx: tx.clone(), title: title.clone(), size: size.clone(), ctx: ctx.clone() };
         let grid = Size { cols: cols.into(), lines: lines.into() };
         let screen = Arc::new(FairMutex::new(Screen::new(&grid, proxy)));
-        screen.lock().dir = spec.dir.clone();
+        screen.lock().dir = dir;
         let (theirs, poll, wake) = (screen.clone(), poller.clone(), ctx.clone());
         thread::spawn(move || {
             let begin = Instant::now();
@@ -1006,5 +1007,53 @@ mod tests {
         }
         assert_eq!(t.screen.lock().ended, Some(Some(0)));
         assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
+    }
+
+    /// Runs two commands in a real PowerShell, after `setup`, and checks that each
+    /// has its own output.
+    #[cfg(windows)]
+    fn powershell(setup: &str, dir: &Path) {
+        let (mut program, env) = shells::with_marks(&["powershell.exe".into()]);
+        let load = program.pop().unwrap();
+        program.extend([format!("{setup}; {load}")]);
+        program.insert(1, "-NoProfile".into());
+        let spec = Spec { program: Some(program), dir: Some(dir.into()), env };
+        let t = Terminal::start(1, spec, &[], (80, 24), &Context::default()).unwrap();
+        for (i, line) in ["", "echo one", "echo two"].iter().enumerate() {
+            if i > 0 {
+                t.write(format!("{line}\r"));
+            }
+            let begin = Instant::now();
+            let ready = |s: &Screen| s.blocks.len() == i + 1 && s.blocks[i].input.is_some();
+            while !ready(&t.screen.lock()) {
+                let blocks = t.screen.lock().blocks.clone();
+                assert!(begin.elapsed() < Duration::from_secs(20), "{setup}: {blocks:#?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let s = t.screen.lock();
+        let seen: Vec<_> = s.blocks[..2].iter().map(|b| s.output(b.id).unwrap().0).collect();
+        assert_eq!(seen, ["one\n", "two\n"], "{setup}");
+        assert!(s.blocks[..2].iter().all(|b| b.exit == Some(0)), "{setup}");
+        assert_eq!(s.dir.as_deref(), Some(&*dirs::plain(dir)), "{setup}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_says_when_commands_end() {
+        // Starts with `\\?\`, like the folders of projects.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let setups = [
+            "$null",
+            "Set-StrictMode -Version Latest",
+            "function global:prompt { throw 'no' }",
+            r"Set-Location -LiteralPath ('\\?\' + $PWD.ProviderPath)",
+        ];
+        thread::scope(|s| {
+            for setup in setups {
+                let dir = &dir;
+                s.spawn(move || powershell(setup, dir));
+            }
+        });
     }
 }
