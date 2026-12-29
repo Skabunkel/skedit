@@ -106,6 +106,7 @@ fn main() -> ExitCode {
     let viewport = ViewportBuilder::default()
         .with_title("skedit")
         .with_app_id("skedit")
+        .with_icon(icons::window_icon())
         .with_decorations(false)
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([640.0, 400.0]);

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=skedit
+Comment=An editor for buck2, Bazel and Cargo workspaces
+Exec=skedit %F
+Icon=skedit
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=skedit
+MimeType=text/plain;inode/directory;

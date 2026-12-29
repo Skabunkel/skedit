@@ -1,9 +1,11 @@
-//! Line icons, drawn from the same path data the mockups use (Lucide, ISC licence).
+//! Line icons (Lucide, ISC licence) and the app icon from `assets/icon.svg`.
 
-use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use eframe::egui::{Color32, IconData, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::{LazyLock, Mutex};
+
+const APP_ICON_SVG: &str = include_str!("../assets/icon.svg");
 
 /// An SVG path on a 24 by 24 grid.
 pub type Icon = &'static str;
@@ -74,6 +76,217 @@ pub fn paint(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
 
 pub fn paint_in(p: &Painter, icon: Icon, rect: Rect, size: f32, color: Color32) {
     paint(p, icon, rect.center(), size, color);
+}
+
+struct Mark {
+    view_size: f32,
+    shapes: Vec<MarkShape>,
+}
+
+enum MarkShape {
+    Polygon { points: Vec<Pos2>, fill: Color32, seam: f32 },
+    Circle { center: Pos2, radius: f32, fill: Color32 },
+}
+
+fn app_mark() -> &'static Mark {
+    static MARK: LazyLock<Mark> = LazyLock::new(|| parse_mark(APP_ICON_SVG));
+    &MARK
+}
+
+/// Paints the app icon from `assets/icon.svg`, centered in `rect`.
+pub fn paint_mark(p: &Painter, rect: Rect, size: f32) {
+    let mark = app_mark();
+    let scale = size / mark.view_size;
+    let origin = rect.center() - vec2(size, size) / 2.0;
+    for shape in &mark.shapes {
+        match shape {
+            MarkShape::Polygon { points, fill, seam } => {
+                let pts = points.iter().map(|q| origin + q.to_vec2() * scale).collect();
+                let stroke =
+                    if *seam > 0.0 { Stroke::new(*seam * scale, *fill) } else { Stroke::NONE };
+                p.add(Shape::convex_polygon(pts, *fill, stroke));
+            }
+            MarkShape::Circle { center, radius, fill } => {
+                p.circle_filled(origin + center.to_vec2() * scale, *radius * scale, *fill);
+            }
+        }
+    }
+}
+
+/// Rasterizes `assets/icon.svg` into an RGBA window/taskbar icon.
+pub fn window_icon() -> IconData {
+    rasterize_mark(app_mark(), 128)
+}
+
+fn rasterize_mark(mark: &Mark, size: u32) -> IconData {
+    const AA: u32 = 4;
+    const SAMPLES: u32 = AA * AA;
+    let step = mark.view_size / (size * AA) as f32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let (mut r, mut g, mut b, mut hits) = (0u32, 0u32, 0u32, 0u32);
+            for sy in 0..AA {
+                let y = ((py * AA + sy) as f32 + 0.5) * step;
+                for sx in 0..AA {
+                    let x = ((px * AA + sx) as f32 + 0.5) * step;
+                    if let Some(c) = sample_mark(mark, x, y) {
+                        r += c.r() as u32;
+                        g += c.g() as u32;
+                        b += c.b() as u32;
+                        hits += 1;
+                    }
+                }
+            }
+            if hits == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let half = hits / 2;
+                rgba.push(((r + half) / hits) as u8);
+                rgba.push(((g + half) / hits) as u8);
+                rgba.push(((b + half) / hits) as u8);
+                rgba.push(((hits * 255 + SAMPLES / 2) / SAMPLES) as u8);
+            }
+        }
+    }
+    IconData { rgba, width: size, height: size }
+}
+
+fn sample_mark(mark: &Mark, x: f32, y: f32) -> Option<Color32> {
+    for shape in mark.shapes.iter().rev() {
+        match shape {
+            MarkShape::Circle { center, radius, fill } => {
+                let (dx, dy) = (x - center.x, y - center.y);
+                if dx * dx + dy * dy <= radius * radius {
+                    return Some(*fill);
+                }
+            }
+            MarkShape::Polygon { points, fill, .. } => {
+                if point_in_polygon(x, y, points) {
+                    return Some(*fill);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn point_in_polygon(x: f32, y: f32, pts: &[Pos2]) -> bool {
+    let mut inside = false;
+    let mut j = pts.len().saturating_sub(1);
+    for (i, pi) in pts.iter().enumerate() {
+        let pj = pts[j];
+        if (pi.y > y) != (pj.y > y) {
+            let x_cross = (pj.x - pi.x) * (y - pi.y) / (pj.y - pi.y) + pi.x;
+            if x < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn parse_mark(svg: &str) -> Mark {
+    let mut view_size = 64.0;
+    let mut shapes = Vec::new();
+    let mut rest = svg;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        if let Some(after) = rest.strip_prefix("!--") {
+            let Some(end) = after.find("-->") else { break };
+            rest = &after[end + 3..];
+            continue;
+        }
+        let Some(close) = rest.find('>') else { break };
+        let tag = rest[..close].trim();
+        rest = &rest[close + 1..];
+        let mut parts = tag.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let attrs = parts.next().unwrap_or("");
+        match name {
+            "svg" => {
+                if let Some(vb) = svg_attr(attrs, "viewBox") {
+                    let nums: Vec<f32> = vb
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .filter_map(|s| s.parse().ok())
+                        .collect();
+                    if nums.len() == 4 {
+                        view_size = nums[2].max(nums[3]).max(1.0);
+                    }
+                }
+            }
+            "polygon" => {
+                let (Some(pts_str), Some(fill)) =
+                    (svg_attr(attrs, "points"), svg_attr(attrs, "fill").and_then(parse_hex_color))
+                else {
+                    continue;
+                };
+                let nums: Vec<f32> = pts_str
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                let points: Vec<Pos2> =
+                    nums.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x, y)).collect();
+                if points.len() >= 3 {
+                    let seam =
+                        svg_attr(attrs, "stroke-width").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    shapes.push(MarkShape::Polygon { points, fill, seam });
+                }
+            }
+            "circle" => {
+                let (Some(cx), Some(cy), Some(r), Some(fill)) = (
+                    svg_attr(attrs, "cx").and_then(|s| s.parse().ok()),
+                    svg_attr(attrs, "cy").and_then(|s| s.parse().ok()),
+                    svg_attr(attrs, "r").and_then(|s| s.parse().ok()),
+                    svg_attr(attrs, "fill").and_then(parse_hex_color),
+                ) else {
+                    continue;
+                };
+                shapes.push(MarkShape::Circle { center: pos2(cx, cy), radius: r, fill });
+            }
+            _ => {}
+        }
+    }
+    Mark { view_size, shapes }
+}
+
+fn svg_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let mut s = attrs;
+    while !s.is_empty() {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        let eq = s.find('=')?;
+        let name = s[..eq].trim();
+        s = s[eq + 1..].trim_start();
+        let quote = s.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        s = &s[1..];
+        let end = s.find(quote)?;
+        let val = &s[..end];
+        s = &s[end + 1..];
+        if name == key {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_hex_color(s: &str) -> Option<Color32> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() == 6 {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    } else if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        Some(Color32::from_rgb(r, g, b))
+    } else {
+        None
+    }
 }
 
 struct Reader<'a> {
@@ -246,5 +459,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn app_icon_svg_parses_and_rasterizes() {
+        let mark = app_mark();
+        assert_eq!(mark.view_size, 64.0);
+        assert!(mark.shapes.len() >= 12);
+        for shape in &mark.shapes {
+            match shape {
+                MarkShape::Polygon { points, .. } => {
+                    for p in points {
+                        assert!((0.0..=64.0).contains(&p.x) && (0.0..=64.0).contains(&p.y));
+                    }
+                }
+                MarkShape::Circle { center, radius, .. } => {
+                    assert!(*radius > 0.0);
+                    assert!((0.0..=64.0).contains(&center.x) && (0.0..=64.0).contains(&center.y));
+                }
+            }
+        }
+        let icon = window_icon();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        // Top-left corner is transparent; center of the bird is opaque.
+        assert_eq!(icon.rgba[3], 0);
+        let mid = ((64 * 128 + 64) * 4) as usize;
+        assert_eq!(icon.rgba[mid + 3], 255);
     }
 }

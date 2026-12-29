@@ -27,6 +27,12 @@ The list of features is like 900 points long. But the idea exists, and i can sho
 ## Using it
 
 ```bash
+make install                          # installs skedit, ske, and (on Linux) the desktop icon
+```
+
+Or install the crates directly with Cargo:
+
+```bash
 cargo install --path crates/skedit    # the editor: skedit
 cargo install --path crates/cli       # the command line: ske
 ```

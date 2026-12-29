@@ -149,7 +149,7 @@ impl App {
             |ui| {
                 ui.add_space(8.0);
                 let (mark, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                icons::paint_in(ui.painter(), icons::BOXES, mark, 17.0, theme::CORAL);
+                icons::paint_mark(ui.painter(), mark, 22.0);
                 MenuBar::new().ui(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.spacing_mut().button_padding = vec2(8.0, 4.0);
