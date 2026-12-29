@@ -20,6 +20,7 @@ pub mod heap;
 pub mod highlight;
 pub mod info;
 pub mod json;
+pub mod links;
 pub mod lsp;
 mod manifest;
 pub mod meaning;

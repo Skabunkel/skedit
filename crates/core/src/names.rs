@@ -104,7 +104,7 @@ fn sources(ws: &Workspace) -> Vec<(PathBuf, Option<String>, Language)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut add = |path: PathBuf, project: Option<String>, l: Option<&Language>| {
-        if let Some(l) = l.filter(|l| !l.syntax.defines.is_empty())
+        if let Some(l) = l.filter(|l| l.syntax.has_names())
             && out.len() < MOST_FILES
             && seen.insert(path.clone())
         {

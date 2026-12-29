@@ -2,6 +2,7 @@
 
 use crate::{Ctx, Res};
 use skedit_core::highlight::{By, Highlighter, State};
+use skedit_core::links::Shelf;
 use skedit_core::names::{self, Id, Names};
 use skedit_core::syntax::Syntax;
 use skedit_core::template::Language;
@@ -113,7 +114,7 @@ impl Ctx {
     fn names(&self, path: &Path) -> Res {
         let l = self.language(path)?;
         let o = names::read(&read(path)?, &l, &self.templates);
-        if l.syntax.defines.is_empty() {
+        if !l.syntax.has_names() {
             return Err(format!("the syntax of {} says nothing about names", l.name));
         }
         let mut order: Vec<_> = o.defs.iter().collect();
@@ -122,6 +123,24 @@ impl Ctx {
             let deep = std::iter::successors(d.parent, |p| o.defs[*p as usize].parent).count();
             let private = if d.public { "" } else { "  (private)" };
             say!("{:>5}  {}{} {}{private}", d.line + 1, "  ".repeat(deep), d.kind, o.name(d));
+        }
+        if o.links.is_empty() {
+            return Ok(());
+        }
+        let ws = Workspace::open(path.parent().unwrap_or(path), self.templates.clone());
+        let shelf = Shelf::of(&ws);
+        say!("\nLinks to");
+        for x in &o.links {
+            let file = shelf.file(&ws, path, &l, &o, x).map(|p| ws.relative(&p));
+            let of: Vec<_> =
+                shelf.targets(&ws, path, &l, &o, x).iter().map(|l| l.to_string()).collect();
+            let of = if of.is_empty() { String::new() } else { format!("  ({})", of.join(", ")) };
+            let to = match (file, of.is_empty()) {
+                (Some(f), _) => format!("  {f}"),
+                (None, true) => "  nothing here".into(),
+                (None, false) => String::new(),
+            };
+            say!("{:>5}  {}{to}{of}", x.line + 1, x.text);
         }
         Ok(())
     }

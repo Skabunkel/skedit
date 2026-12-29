@@ -27,3 +27,7 @@ define(kind = "function", match = "def <name>")
 define(kind = "variable", match = "^ <name> =")
 define(kind = "variable", match = "for <name> in")
 define(kind = "variable", match = "((|,) *? *? <name>", head_of = "function")
+
+# ---- What comes from elsewhere
+
+link(match = "load ( <string>", to = ["label:{{string}}"])

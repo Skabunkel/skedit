@@ -7,5 +7,5 @@ mod print;
 
 pub use edit::{BuildFile, Found, Glob, Rule};
 pub use lex::{SyntaxError, Tok, Token, lex, quote};
-pub use parse::{Expr, Item, Items, Key, Kind, Node, NodeKind, parse};
+pub use parse::{Expr, Item, Items, Key, Kind, Kind as ExprKind, Node, NodeKind, parse};
 pub use print::format;

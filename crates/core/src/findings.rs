@@ -2,8 +2,9 @@
 //! whoever says it, with the changes that would fix it.
 
 use crate::json::Json;
+use crate::ops::{self, Plan};
 use crate::template::Format;
-use crate::workspace::slashed;
+use crate::workspace::{Label, Workspace, slashed};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -59,6 +60,32 @@ pub struct Finding {
     /// The page about the rule.
     pub link: String,
     pub fixes: Vec<Fix>,
+    pub ways: Vec<Way>,
+}
+
+/// Something to do about a finding that is not a change to the file it is in.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Way {
+    /// Adds a dependency. With `users`, for whoever uses `from` as well.
+    Depend { from: Label, to: Label, users: bool },
+    /// Takes one away.
+    Drop { from: Label, to: Label },
+    /// Makes a file, as part of a target.
+    Create { to: Label, path: PathBuf },
+    /// Looks for a package with this name.
+    Package { to: Label, name: String },
+}
+
+impl Way {
+    /// How to carry it out. A package is for people to pick.
+    pub fn plan(&self, ws: &Workspace) -> Option<Result<Plan, String>> {
+        Some(match self {
+            Way::Depend { from, to, users } => ops::add_dep_for(ws, from, to, *users),
+            Way::Drop { from, to } => ops::remove_dep(ws, from, to),
+            Way::Create { to, path } => ops::add_file(ws, to, path, None),
+            Way::Package { .. } => return None,
+        })
+    }
 }
 
 impl Finding {
@@ -293,7 +320,19 @@ fn rustc_one(m: &Json, base: &Path, files: &mut Files) -> Option<Finding> {
     }
     let source = if code.starts_with("clippy::") { "clippy" } else { "rustc" };
     let source = source.to_string();
-    Some(Finding { path, at, line, col, severity, source, code, message, link, fixes })
+    Some(Finding {
+        path,
+        at,
+        line,
+        col,
+        severity,
+        source,
+        code,
+        message,
+        link,
+        fixes,
+        ways: vec![],
+    })
 }
 
 fn suggestions(said: &str, spans: &[Json], path: &Path, base: &Path, text: &Text) -> Vec<Fix> {
@@ -432,6 +471,7 @@ fn sarif(out: &str, name: &str, base: &Path, files: &mut Files) -> Vec<Finding> 
                 message: r.path("message/text").str().unwrap_or_default().into(),
                 link: rule.and_then(|r| r.get("helpUri").str()).unwrap_or_default().into(),
                 fixes,
+                ways: vec![],
                 code,
                 path,
             });
@@ -482,6 +522,7 @@ fn lines(out: &str, name: &str, pattern: &str, base: &Path, files: &mut Files) -
             message: get("message").trim().into(),
             link: String::new(),
             fixes: vec![],
+            ways: vec![],
         });
     }
     found
@@ -724,6 +765,7 @@ mod tests {
             message: String::new(),
             link: String::new(),
             fixes: vec![],
+            ways: vec![],
         };
         let after = |at, removed, added| {
             let mut f = f.clone();

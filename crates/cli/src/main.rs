@@ -16,13 +16,15 @@ use args::Args;
 use skedit_core::build::{self, Verb};
 use skedit_core::engine::Engine;
 use skedit_core::info;
+use skedit_core::links::{self, Shelf};
+use skedit_core::names::Names;
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change};
 use skedit_core::share::{self, Fetched, Profile, Updated};
 use skedit_core::template::{Kind, Origin, Template, Templates};
 use skedit_core::workspace::{Label, Source, Target, Workspace};
 use skedit_core::{builtin, check, dirs, findings};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -63,8 +65,9 @@ ske - manage buck2, Bazel and Cargo projects
 
   ske build|test|run [project]... [-- args]
   ske fmt [path]... [--check]                  Format build files
-  ske check [project | file]... [--fix]        Run clippy and its like. --fix does what
-                                               they are sure about
+  ske check [project | file]... [--fix]        Run clippy and its like, and find missing
+                                               and unused dependencies. --fix does what
+                                               is sure, and adds what is missing
 
   ske template ls | show <name> | check <folder>
   ske template find <words | @someone>         Look on GitHub for languages people share
@@ -80,7 +83,7 @@ ske - manage buck2, Bazel and Cargo projects
   ske syntax show <file>                       Every token, and which rule made it
   ske syntax test <file | folder>...           Check colours against comments like
                                                `//  ^^^ keyword` below a line
-  ske syntax names <file>                      What a file defines
+  ske syntax names <file>                      What a file defines, and what it links to
   ske syntax graph <name>                      Who defines it, uses it, and what it uses
 
 A project is a folder with a build file. Name one by folder, name or label:
@@ -389,14 +392,15 @@ impl Ctx {
     }
 
     fn check(&self, which: &[&str]) -> Res<ExitCode> {
-        let ws = Workspace::open(&self.cwd, self.templates.clone());
+        let mut ws = Workspace::open(&self.cwd, self.templates.clone());
         let mut checks: Vec<check::Check> = Vec::new();
         let mut only: Vec<PathBuf> = Vec::new();
         for w in which {
             let path = self.path(w);
             let new = if path.is_file() {
                 let new = check::for_file(&ws, &path);
-                if new.is_empty() {
+                let links = ws.language(&path).is_some_and(|l| !l.syntax.links.is_empty());
+                if new.is_empty() && !links {
                     return Err(format!("no template says how to check {w}"));
                 }
                 only.push(path);
@@ -427,6 +431,7 @@ impl Ctx {
                 }
             }
         }
+        found.extend(links::check(&ws, &Shelf::of(&ws), &Names::of(&ws, &Names::default())));
         found.sort_by(|a, b| (&a.path, a.at.start).cmp(&(&b.path, b.at.start)));
         found.dedup();
         // Checking a project checks what it needs as well.
@@ -448,6 +453,30 @@ impl Ctx {
                 }
             }
             found.retain(|f| !f.fixes.iter().any(|x| x.safe));
+            let mut done: HashSet<findings::Way> = HashSet::new();
+            let mut left = Vec::new();
+            for f in found {
+                // With more than one to pick from, that is up to a person.
+                let [way @ findings::Way::Depend { .. }] = &f.ways[..] else {
+                    left.push(f);
+                    continue;
+                };
+                if done.contains(way) {
+                    continue;
+                }
+                match way.plan(&ws).expect("this one has a plan") {
+                    Ok(plan) => {
+                        done.insert(way.clone());
+                        self.finish(&ws, plan)?;
+                        ws.reload();
+                    }
+                    Err(e) => {
+                        trouble.push(e);
+                        left.push(f);
+                    }
+                }
+            }
+            found = left;
         }
         found.iter().for_each(|f| say!("{}", findings::show(f, &ws.root)));
         trouble.iter().for_each(|t| eprintln!("ske: {t}"));

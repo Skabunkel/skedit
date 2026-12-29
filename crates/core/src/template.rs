@@ -270,6 +270,8 @@ pub struct Rule {
     /// Where new files of a category go, when not the category's own `dir`.
     pub dirs: Vec<(String, String)>,
     pub deps: String,
+    /// The attributes with dependencies that whoever uses this one gets as well.
+    pub passes_on: Vec<String>,
     /// What a target of this rule can depend on.
     pub deps_on: Vec<Kind>,
     /// The `.bzl` file `call` comes from, when it is not built in.
@@ -498,6 +500,14 @@ fn eval(e: &Expr, vars: &HashMap<String, Value>) -> Res<Value> {
     }
 }
 
+impl Rule {
+    /// Every attribute that lists dependencies.
+    pub fn deps_in(&self) -> impl Iterator<Item = &str> {
+        let more = self.passes_on.iter().filter(|a| **a != self.deps);
+        std::iter::once(&self.deps).chain(more).map(String::as_str)
+    }
+}
+
 impl Template {
     pub fn load(dir: &Path) -> Res<Template> {
         let path = dir.join(MANIFEST);
@@ -573,6 +583,7 @@ impl Template {
                         files: a.pairs("files")?,
                         dirs: a.pairs("dirs")?,
                         deps: a.str("deps")?.unwrap_or_else(|| "deps".into()),
+                        passes_on: a.strs("passes_on")?,
                         deps_on: if deps_on.is_empty() {
                             vec![Kind::Library, Kind::Other]
                         } else {

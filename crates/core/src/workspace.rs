@@ -79,6 +79,8 @@ pub struct Source {
 pub struct Dep {
     pub raw: String,
     pub label: Label,
+    /// The attribute it is listed in. Empty for Cargo.
+    pub attr: String,
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +364,20 @@ impl Workspace {
         }
     }
 
+    /// A label without a name, for what is written in a folder.
+    pub(crate) fn here(&self, dir: &Path) -> Label {
+        let rel = dir.strip_prefix(&self.root).map(slashed).unwrap_or_default();
+        let (cell, package) = self.cell_and_package(&rel);
+        Label { cell, package, name: String::new() }
+    }
+
+    /// The folder of a label's package. None when its cell is not one of ours.
+    pub(crate) fn folder_of(&self, l: &Label) -> Option<PathBuf> {
+        let l = self.normal(l.clone());
+        let base = if l.cell.is_empty() { "" } else { self.cell_dir(&l.cell)? };
+        Some(self.root.join(base).join(l.package))
+    }
+
     /// `root//x:y` and `//x:y` are the same thing.
     fn normal(&self, mut l: Label) -> Label {
         if self.cells.iter().any(|(n, p)| *n == l.cell && (p == "." || p.is_empty())) {
@@ -445,13 +461,20 @@ impl Workspace {
             }
         }
 
-        let deps_attr = rule.as_ref().map_or("deps", |(_, r)| &r.deps);
-        let deps = r.values(deps_attr).strings.into_iter();
-        let deps = deps.map(|raw| Dep { label: self.normal(Label::parse(&raw, &here)), raw });
+        let deps_in = deps_in(rule.as_ref().map(|(_, r)| r));
+        let deps = deps_in.iter().flat_map(|a| {
+            let dep = |raw: String| Dep {
+                label: self.normal(Label::parse(&raw, &here)),
+                raw,
+                attr: a.to_string(),
+            };
+            r.values(a).strings.into_iter().map(dep)
+        });
         let known: HashSet<&str> = attrs
             .iter()
             .map(|(_, a)| a.as_str())
-            .chain(["name", "visibility", deps_attr])
+            .chain(["name", "visibility"])
+            .chain(deps_in.iter().copied())
             .collect();
         Target {
             label: Label { name: r.name.into(), ..here.clone() },
@@ -627,6 +650,12 @@ impl Workspace {
         out
     }
 
+    /// What `label` can use: its dependencies, and what those pass on.
+    pub fn reach(&self, label: &Label) -> Vec<Label> {
+        let index: HashMap<&Label, &Target> = self.targets().map(|(_, t)| (&t.label, t)).collect();
+        reach(&index, label)
+    }
+
     /// The chain of dependencies leading from one target to another.
     pub fn dep_path(&self, from: &Label, to: &Label) -> Option<Vec<Label>> {
         let index: HashMap<&Label, &Target> = self.targets().map(|(_, t)| (&t.label, t)).collect();
@@ -653,6 +682,31 @@ impl Workspace {
         }
         None
     }
+}
+
+/// The attributes of a rule that list dependencies.
+pub(crate) fn deps_in(rule: Option<&Rule>) -> Vec<&str> {
+    rule.map_or(vec!["deps"], |r| r.deps_in().collect())
+}
+
+/// See [`Workspace::reach`].
+pub(crate) fn reach(index: &HashMap<&Label, &Target>, label: &Label) -> Vec<Label> {
+    let mut out = vec![label.clone()];
+    let mut i = 0;
+    while i < out.len() {
+        let deps = index.get(&out[i]).into_iter().flat_map(|t| {
+            let on = t.rule.as_ref().map_or(&[][..], |(_, r)| &r.passes_on);
+            t.deps.iter().filter(move |d| i == 0 || on.contains(&d.attr))
+        });
+        let new: Vec<Label> = deps.map(|d| d.label.clone()).collect();
+        for l in new {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// When a folder stands for a target: the one named after it, else a library or

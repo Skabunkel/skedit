@@ -59,8 +59,7 @@ pub fn ask(from: &Packages, root: &Path, name: &str, version: &str) -> Res<Info>
     if info.name.is_empty() {
         info.name = name.into();
     }
-    let vars = [("name", info.name.as_str()), ("version", &info.version)];
-    let file = from.described_in.iter().find_map(|p| find(&fill(p, &vars)));
+    let file = source(from, &info.name, &info.version);
     let said = file.and_then(|f| fs::read_to_string(f).ok()).map(|t| comments(&t));
     for f in &mut info.features {
         if let Some(about) = said.as_ref().and_then(|s| s.get(&f.name)) {
@@ -69,6 +68,12 @@ pub fn ask(from: &Packages, root: &Path, name: &str, version: &str) -> Res<Info>
     }
     info.features.sort_by_key(Feature::is_plumbing);
     Ok(info)
+}
+
+/// The manifest of a package, as its author wrote it. Only when it is here already.
+pub fn source(from: &Packages, name: &str, version: &str) -> Option<PathBuf> {
+    let vars = [("name", name), ("version", version)];
+    from.described_in.iter().find_map(|p| find(&fill(p, &vars)))
 }
 
 /// Makes a link out of what a package says about itself. Only for the web: what

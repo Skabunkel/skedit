@@ -66,6 +66,19 @@ In the editor, right-click things. Build files are out of sight in the project v
 whole workspace does. This works without a language server too, for any language with a [syntax file](docs/syntax.md).
 Those are small, and you can write and share them.
 
+### Dependencies that write themselves
+
+skedit knows which target every header and crate is from. Include `greet/greet.h` or write `use greet::hello` without
+depending on `//libs/greet`, and it is marked. `Alt+Enter` adds the dependency to the build file.
+
+- A header or crate that is nowhere: `Alt+Enter` creates the file, or looks for the crate.
+- A dependency that nothing uses has a faint mark in the build file, and says "not used" in the project view. `Alt+Enter`
+  removes it, or keeps it with a `# keep` comment.
+- `F12` on an include opens it.
+
+This is about the build and not about types, so it works without a language server, in buck2, Bazel and Cargo.
+`ske check` lists the same, and `ske check --fix` adds what is missing. It never removes a dependency by itself.
+
 ### Changing code
 
 | | |

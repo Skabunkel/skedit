@@ -106,3 +106,16 @@ define(kind = "variable", match = "for <name> in")
 define(kind = "variable", match = "(with|except) <any> as <name>")
 define(kind = "field", match = "^ self . <name> =")
 define(kind = "variable", match = "((|,) *? *? <name>", head_of = "function")
+
+# ---- What comes from elsewhere
+
+PLACES = [
+    "{{dir}}/{{path}}.py",
+    "{{dir}}/{{path}}/__init__.py",
+    "{{root}}/{{path}}.py",
+    "{{root}}/{{path}}/__init__.py",
+]
+
+link(match = "import <path>", to = PLACES)
+link(match = "from <path> import", to = PLACES)
+link(match = "from . <path> import", to = PLACES)

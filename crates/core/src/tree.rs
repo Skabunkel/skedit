@@ -3,8 +3,8 @@
 //! who uses it, and in what.
 
 use crate::highlight::{Class, Highlighter, State, Token};
-use crate::syntax::Define;
-use std::collections::HashMap;
+use crate::syntax::{Define, Syntax};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// One token. Spaces and comments are left out, and a string is one of these.
@@ -155,17 +155,36 @@ impl Shape {
         self.0.iter().any(|(i, _)| *i == Item::Name)
     }
 
+    /// Whether there is something in it to look for elsewhere.
+    pub fn catches(&self) -> bool {
+        self.0.iter().any(|(i, _)| matches!(i, Item::Name | Item::Path | Item::Text))
+    }
+
     /// Where it ends when it starts at `at`, and which token is the `<name>`.
     fn find(&self, text: &str, toks: &[Tok], at: usize) -> Option<(usize, usize)> {
         let mut steps = 200;
-        let mut name = None;
-        let end = go(&self.0, text, toks, (at, at), &mut name, &mut steps)?;
-        Some((end, name?))
+        let mut caught = Caught::default();
+        let end = go(&self.0, text, toks, (at, at), &mut caught, &mut steps)?;
+        Some((end, caught.name?))
+    }
+
+    /// The tokens of the first `<name>`, `<path>` or `<string>`.
+    fn catch(&self, text: &str, toks: &[Tok], at: usize) -> Option<(usize, usize)> {
+        let mut caught = Caught::default();
+        go(&self.0, text, toks, (at, at), &mut caught, &mut 200)?;
+        caught.any
     }
 }
 
 fn is(text: &str, toks: &[Tok], at: usize, want: &str) -> Option<usize> {
     let (mut i, start) = (at, toks.get(at)?.at as usize);
+    // `#  include` is one word to C.
+    if toks[at].class == Class::Preproc {
+        let word = text[toks[at].range()].split_whitespace();
+        if word.flat_map(str::chars).eq(want.chars()) {
+            return Some(at + 1);
+        }
+    }
     // `::` can be two tokens, as long as nothing is in between.
     while i < toks.len() && toks[i].range().end <= start + want.len() {
         i += 1;
@@ -194,21 +213,29 @@ fn path(text: &str, toks: &[Tok], at: usize, kind: bool) -> Option<usize> {
     Some(i)
 }
 
+/// What a shape is about.
+#[derive(Clone, Copy, Default)]
+struct Caught {
+    name: Option<usize>,
+    /// From which token to which.
+    any: Option<(usize, usize)>,
+}
+
 fn go(
     items: &[(Item, bool)],
     text: &str,
     toks: &[Tok],
     (start, at): (usize, usize),
-    name: &mut Option<usize>,
+    caught: &mut Caught,
     steps: &mut u32,
 ) -> Option<usize> {
     let Some(((item, maybe), rest)) = items.split_first() else { return Some(at) };
     *steps = steps.checked_sub(1)?;
-    let had = *name;
+    let had = *caught;
     let after = match item {
         Item::Is(all) => all.iter().find_map(|w| is(text, toks, at, w)),
         Item::Name => toks.get(at).filter(|t| t.name).map(|_| {
-            *name = name.or(Some(at));
+            caught.name = caught.name.or(Some(at));
             at + 1
         }),
         Item::Path => path(text, toks, at, false),
@@ -223,10 +250,10 @@ fn go(
         Item::Any => {
             let mut i = at;
             for _ in 0..60 {
-                if let Some(end) = go(rest, text, toks, (start, i), name, steps) {
+                if let Some(end) = go(rest, text, toks, (start, i), caught, steps) {
                     return Some(end);
                 }
-                *name = had;
+                *caught = had;
                 let t = toks.get(i)?;
                 i = match t.mate {
                     Some(m) if m as usize > i => m as usize + 1,
@@ -238,11 +265,16 @@ fn go(
             None
         }
     };
-    if let Some(end) = after.and_then(|i| go(rest, text, toks, (start, i), name, steps)) {
+    if let Some(i) = after
+        && matches!(item, Item::Name | Item::Path | Item::Text)
+    {
+        caught.any = caught.any.or(Some((at, i)));
+    }
+    if let Some(end) = after.and_then(|i| go(rest, text, toks, (start, i), caught, steps)) {
         return Some(end);
     }
-    *name = had;
-    if *maybe { go(rest, text, toks, (start, at), name, steps) } else { None }
+    *caught = had;
+    if *maybe { go(rest, text, toks, (start, at), caught, steps) } else { None }
 }
 
 /// Something that gets a name.
@@ -277,17 +309,39 @@ pub struct Use {
     pub member: bool,
 }
 
+/// Something that comes from elsewhere.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    /// Number in [`crate::syntax::Syntax::links`].
+    pub rule: u16,
+    /// What it says, without quotes, and where that is.
+    pub text: Box<str>,
+    pub at: Range<u32>,
+    pub line: u32,
+    /// In characters.
+    pub col: u32,
+    /// What it is quoted with.
+    pub quote: Option<char>,
+}
+
 /// The names in one file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outline {
     pub names: Vec<Box<str>>,
     pub defs: Vec<Def>,
     pub uses: Vec<Use>,
+    /// In order, with one for each place.
+    pub links: Vec<Link>,
 }
 
 impl Outline {
     pub fn name(&self, d: &Def) -> &str {
         &self.names[d.name as usize]
+    }
+
+    /// The link at a place.
+    pub fn link_at(&self, at: u32) -> Option<&Link> {
+        self.links.iter().find(|l| (l.at.start..=l.at.end).contains(&at))
     }
 
     /// The innermost definition around a place.
@@ -449,6 +503,7 @@ pub fn outline(h: &Highlighter, text: &str) -> Outline {
             }
         }
     }
+    o.links = links(s, text, &toks);
     // Innermost ones, by going along with a stack.
     let mut order: Vec<u32> = (0..o.defs.len() as u32).collect();
     let whole = |o: &Outline, i: u32| o.defs[i as usize].whole.clone();
@@ -489,6 +544,78 @@ pub fn outline(h: &Highlighter, text: &str) -> Outline {
         });
     }
     o
+}
+
+fn links(s: &Syntax, text: &str, toks: &[Tok]) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::new();
+    if s.links.is_empty() {
+        return out;
+    }
+    // In the middle of a path is where it goes on, not where it starts. That can be
+    // in brackets too: `use a::{b::c, d::e}`.
+    let mut until = 0;
+    let inside = |i: usize| {
+        let after = (i > 1 && is(text, toks, i - 2, "::") == Some(i))
+            || (i > 0 && text[toks[i - 1].range()] == *".");
+        if let Some(m) = toks[i].mate.filter(|_| after) {
+            until = until.max(m as usize);
+        }
+        after || i < until
+    };
+    // Names that are brought in from inside something else.
+    let brought: HashSet<&str> = (0..toks.len())
+        .map(inside)
+        .zip(toks)
+        .filter(|x| x.0)
+        .map(|(_, t)| &text[t.range()])
+        .collect();
+    let found = |shape: &Shape| {
+        (0..toks.len())
+            .any(|i| go(&shape.0, text, toks, (i, i), &mut Caught::default(), &mut 200).is_some())
+    };
+    let unsure: Vec<bool> = s.links.iter().map(|l| l.unless.iter().any(found)).collect();
+    // The first token that is not part of an earlier link.
+    let mut free = 0;
+    for i in 0..toks.len() {
+        for (n, l) in s.links.iter().enumerate().filter(|(n, _)| !unsure[*n]) {
+            let Some((from, to)) = l.shape.catch(text, toks, i) else { continue };
+            // On its own, a name means whatever it was brought in as.
+            if from < free || (from == i && brought.contains(&text[toks[i].range()])) {
+                continue;
+            }
+            let mut at = toks[from].range().start..toks[to - 1].range().end;
+            let mut quote = None;
+            if toks[from].class == Class::String {
+                (at, quote) = unquoted(text, at);
+            }
+            if at.is_empty() {
+                continue;
+            }
+            free = to;
+            let start = text[..at.start].rfind('\n').map_or(0, |i| i + 1);
+            out.push(Link {
+                rule: n as u16,
+                text: text[at.clone()].into(),
+                at: at.start as u32..at.end as u32,
+                line: toks[from].line,
+                col: text[start..at.start].chars().count() as u32,
+                quote,
+            });
+            break;
+        }
+    }
+    out
+}
+
+/// What is between the quotes, and what those are.
+fn unquoted(text: &str, at: Range<usize>) -> (Range<usize>, Option<char>) {
+    let s = &text[at.clone()];
+    let Some(open) = s.find(['"', '\'', '`', '<']) else { return (at, None) };
+    let quote = s[open..].chars().next();
+    let close = if quote == Some('<') { Some('>') } else { quote };
+    let from = open + 1;
+    let to = close.and_then(|c| s[from..].find(c)).map_or(s.len(), |i| from + i);
+    (at.start + from..at.start + to, quote)
 }
 
 /// Which definition a place is in, asked from front to back.

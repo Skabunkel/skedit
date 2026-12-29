@@ -457,7 +457,7 @@ impl Doc {
 
     /// The names in here, when the syntax file says how to find them.
     pub fn outline(&mut self) -> Option<Arc<Outline>> {
-        let h = self.highlighter.as_ref().filter(|h| !h.syntax().defines.is_empty())?;
+        let h = self.highlighter.as_ref().filter(|h| h.syntax().has_names())?;
         let now = self.buffer.revision;
         if self.outline.as_ref().is_none_or(|(r, _)| *r != now) {
             // This has to be over before the next frame.

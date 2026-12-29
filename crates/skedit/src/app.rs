@@ -1203,6 +1203,12 @@ impl App {
                 }
             }
         }
+        // We know what the build knows, and that is all there is to an include.
+        if let Some(path) = self.linked(at, true) {
+            self.open(&path);
+            return;
+        }
+        let Some(d) = self.docs.get(self.active) else { return };
         self.jumping = self.servers.ask(d, at, |c, p, pos| c.definition(p, pos));
         self.jumping_from = at;
         if self.jumping.is_none() {

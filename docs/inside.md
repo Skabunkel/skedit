@@ -33,6 +33,18 @@ new and how far they can be seen. `core/src/names.rs` does that for all sources 
 background and joins them with the build graph. The editor uses it when there is no
 language server, or when that has no answer (`skedit/src/symbols.rs`).
 
+**Links** (`core/src/links.rs`) are what a file includes or imports. A `Shelf` holds all
+that can be linked to: headers by what one writes to include them, libraries by what code
+calls them, both with their target. A link into a target that this one cannot reach
+(`Workspace::reach`) is a finding, with the change to the build files that settles it as
+a `Way`. What a rule hands on to its users is up to the template: `exported_deps` in
+buck2, `deps` in Bazel, nothing in Cargo. The open file is looked at while you type, all
+others when something is saved.
+
+Saying that a dependency is not used is easy to get wrong. So we only do when every file
+of a target was read by a syntax with links, when we know what code would call it, and
+when no file so much as mentions that, not even in a comment.
+
 **Language servers** (`core/src/lsp.rs`) get `compile_commands.json` or
 `rust-project.json`, written by `core/src/export.rs` from the build files. They only
 hear what changed in a file, if they can take that.

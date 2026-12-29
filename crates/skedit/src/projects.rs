@@ -247,6 +247,15 @@ impl Builder<'_> {
                         Some((_, k)) => row.icon(kind_icon(k.kind), theme::kind(k.kind)),
                         None => row.icon(icons::PACKAGE, theme::FAINT).note("elsewhere"),
                     };
+                    if self.app.checks.is_unused(
+                        &t.label,
+                        &d.label,
+                        self.ws.engine == Engine::Cargo,
+                    ) {
+                        row.dim = true;
+                        row.note = "not used".into();
+                        row.tip = "No file here seems to use it".into();
+                    }
                     self.rows.push(row);
                 }
             }

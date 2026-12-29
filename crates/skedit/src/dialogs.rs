@@ -613,6 +613,15 @@ impl Dialog {
         }))
     }
 
+    /// Starts with looking for one.
+    pub fn find_package(from: Packages, to: Label, name: &str) -> Dialog {
+        let mut d = Dialog::add_package(from, Some(to));
+        if let Dialog::AddPackage(a) = &mut d {
+            a.text = name.into();
+        }
+        d
+    }
+
     /// For a package that is here already: its features.
     pub fn package(from: Packages, l: &Label, app: &App) -> Dialog {
         let mut d = Dialog::add_package(from, None);

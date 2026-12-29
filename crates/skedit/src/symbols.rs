@@ -5,12 +5,14 @@ use crate::app::{App, Completing};
 use crate::doc::Doc;
 use crate::palette::{Palette, Spot};
 use skedit_core::dirs;
+use skedit_core::findings::Finding;
 use skedit_core::highlight::Class;
+use skedit_core::links::{self, Shelf};
 use skedit_core::lsp::Completion;
 use skedit_core::names::{Id, Names, Reach, Stand};
 use skedit_core::tree::{Def, Outline};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -21,7 +23,9 @@ const MOST: usize = 2000;
 #[derive(Default)]
 pub struct Symbols {
     pub names: Arc<Names>,
-    incoming: Option<Receiver<Names>>,
+    /// What there is to include and import.
+    pub shelf: Arc<Shelf>,
+    incoming: Option<Receiver<(Names, Shelf, Vec<Finding>)>>,
     /// Something changed while it was reading.
     again: bool,
 }
@@ -57,13 +61,15 @@ impl App {
             return;
         }
         let Some(ws) = self.ws.clone() else {
-            self.symbols.names = Arc::default();
+            self.symbols = Symbols::default();
             return;
         };
         let (tx, rx) = channel();
         let (before, ctx) = (self.symbols.names.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Names::of(&ws, &before));
+            let (names, shelf) = (Names::of(&ws, &before), Shelf::of(&ws));
+            let found = links::check(&ws, &shelf, &names);
+            let _ = tx.send((names, shelf, found));
             ctx.request_repaint();
         });
         self.symbols.incoming = Some(rx);
@@ -72,7 +78,10 @@ impl App {
     pub fn indexed(&mut self) {
         let Some(rx) = &self.symbols.incoming else { return };
         match rx.try_recv() {
-            Ok(n) => self.symbols.names = Arc::new(n),
+            Ok((names, shelf, found)) => {
+                (self.symbols.names, self.symbols.shelf) = (Arc::new(names), Arc::new(shelf));
+                self.checks.take_links(found, &self.docs);
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => {}
         }
@@ -131,8 +140,22 @@ impl App {
         self.focus_editor = true;
     }
 
+    /// The file that an include or an import at a place is about.
+    pub fn linked(&mut self, at: u64, only_quoted: bool) -> Option<PathBuf> {
+        let d = self.docs.get_mut(self.active)?;
+        let o = d.outline()?;
+        let link = o.link_at(at as u32).filter(|l| l.quote.is_some() || !only_quoted)?;
+        let d = &self.docs[self.active];
+        let (path, language) = (d.path.as_ref()?, d.language.as_ref()?);
+        self.symbols.shelf.file(self.ws.as_ref()?, path, language, &o, link)
+    }
+
     /// Looks for a definition by name. Says so when there is none.
     pub fn definition_by_name(&mut self, at: u64) {
+        if let Some(path) = self.linked(at, false) {
+            self.open(&path);
+            return;
+        }
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let Some(o) = d.outline() else {
             let names = d.language.as_ref().is_some_and(|l| !l.syntax.defines.is_empty());

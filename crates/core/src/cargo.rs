@@ -20,6 +20,10 @@ pub const MANIFEST: &str = "Cargo.toml";
 /// Stands where the cell goes, in labels of crates from a registry.
 pub const ELSEWHERE: &str = "crates.io";
 
+/// The attribute with dependencies that are not shown as such: what only the tests of
+/// a library get, and crates from other workspaces.
+pub(crate) const UNSEEN: &str = "unseen_deps";
+
 /// The sorts of targets: what templates call them, the switch that picks one,
 /// where Cargo looks for them, and what they are to us.
 const SORTS: [(&str, &str, &str, Kind); 5] = [
@@ -100,7 +104,7 @@ pub fn mentioned<'a>(ws: &'a Workspace, line: &str) -> Option<&'a Target> {
 }
 
 /// `a/b/../c` is `a/c`. None when it leads out of the workspace.
-fn tidy(path: &str) -> Option<String> {
+pub(crate) fn tidy(path: &str) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
     for c in Path::new(path).components() {
         match c {
@@ -423,8 +427,11 @@ pub(crate) fn projects(ws: &Workspace, dirs: &[String]) -> (Vec<Project>, HashMa
         for t in &mut p.targets {
             let tests = matches!(t.call.as_str(), "cargo_test" | "cargo_example" | "cargo_bench");
             if let Some(l) = own.filter(|l| **l != t.label) {
-                t.deps.push(Dep { raw: String::new(), label: l.clone() });
+                t.deps.push(Dep { raw: String::new(), label: l.clone(), attr: String::new() });
             }
+            let lost = |n: &&Need| n.dir.as_ref().is_some_and(|d| !libraries.contains_key(d));
+            let unseen = needs.iter().filter(|n| (n.for_tests && !tests) || lost(n));
+            t.attrs.insert(UNSEEN.into(), unseen.map(|n| n.name.to_string()).collect());
             for n in needs.iter().filter(|n| tests || !n.for_tests) {
                 let label = match &n.dir {
                     Some(d) => libraries.get(d).cloned(),
@@ -444,7 +451,7 @@ pub(crate) fn projects(ws: &Workspace, dirs: &[String]) -> (Vec<Project>, HashMa
                 let Some(label) = label.filter(|l| t.deps.iter().all(|d| d.label != *l)) else {
                     continue;
                 };
-                t.deps.push(Dep { raw: n.name.into(), label });
+                t.deps.push(Dep { raw: n.name.into(), label, attr: String::new() });
             }
         }
     }
@@ -646,6 +653,12 @@ fn tables(m: &Json) -> Vec<String> {
         }
     }
     out
+}
+
+/// Where a manifest asks for a dependency.
+pub fn place(text: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    let all = tables(&manifest::read(text).ok()?);
+    all.iter().find_map(|t| manifest::place(text, t, name))
 }
 
 /// Takes a dependency out of every table it is in.

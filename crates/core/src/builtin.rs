@@ -89,8 +89,9 @@ pub fn install(kind: &str, only: Option<&str>) -> io::Result<Vec<String>> {
 /// Says what a template looked like when we put it there.
 pub const MARK: &str = ".installed";
 
-/// The Rust template from before there were marks.
-const UNMARKED: &str = "e9b061386ad0de21";
+/// What was put there before there were marks: Rust, C, C++ and the common languages.
+const UNMARKED: [&str; 4] =
+    ["e9b061386ad0de21", "be8363a34c4c6877", "8ebddac365056ee4", "3dd878e509378e85"];
 
 /// A fingerprint of everything in a template.
 pub fn print_of(dir: &Path) -> u64 {
@@ -136,8 +137,11 @@ pub fn refresh(kind: &str) -> io::Result<()> {
             continue;
         }
         let now = format!("{:016x}", print_of(&dir));
-        let mark = fs::read_to_string(dir.join(MARK)).unwrap_or_else(|_| UNMARKED.into());
-        if mark.trim() == now {
+        let untouched = match fs::read_to_string(dir.join(MARK)) {
+            Ok(mark) => mark.trim() == now,
+            Err(_) => UNMARKED.contains(&now.as_str()),
+        };
+        if untouched {
             fs::remove_dir_all(&dir)?;
             install(kind, Some(name))?;
         }

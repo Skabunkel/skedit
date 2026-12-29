@@ -85,3 +85,23 @@ define(kind = "variable", match = "for <name> in")
 define(kind = "variable", match = "mut? <name> :", head_of = "function")
 define(kind = "field", match = "pub? <group>? <name> :", body_of = "struct", public_if = "pub")
 define(kind = "variant", match = "<name>", body_of = "enum")
+define(kind = "declaration", match = "use <path> as <name> ;")
+
+# ---- What comes from elsewhere
+
+STD = ["alloc", "core", "proc_macro", "std", "test"]
+
+link(match = "use <name> ::", to = ["library:{{name}}"], must = True, known = STD)
+link(match = "use <name> (;|as)", to = ["library:{{name}}"], must = True, known = STD)
+link(match = "extern crate <name>", to = ["library:{{name}}"], must = True, known = STD)
+# With `use x::*` in the file, this can be something from `x`.
+link(match = "<name> ::", to = ["library:{{name}}"], known = STD, unless = ":: *")
+link(
+    match = "mod <name> ;",
+    to = [
+        "{{dir}}/{{stem}}/{{name}}.rs",
+        "{{dir}}/{{stem}}/{{name}}/mod.rs",
+        "{{dir}}/{{name}}.rs",
+        "{{dir}}/{{name}}/mod.rs",
+    ],
+)

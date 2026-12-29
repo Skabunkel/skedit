@@ -154,6 +154,7 @@ This is what "Add new file" offers. C has two, Rust has one.
 | `files` | Which attribute each category goes in: `{"code": "srcs", "header": "raw_headers"}`. |
 | `dirs` | Overrides a category's `dir`, so that tests go in `tests`. |
 | `deps` | The attribute with dependencies. `deps` unless you say otherwise. |
+| `passes_on` | Attributes with dependencies that whoever uses the target gets too: `["exported_deps"]` for `cxx_library`, `["deps"]` for `cc_library` in Bazel. Without this, a target has to list all it uses itself. |
 | `deps_on` | Which kinds it can depend on. Libraries and `other` unless you say otherwise. |
 | `load` | The `.bzl` file `call` comes from. A `load()` is added when it is missing. |
 | `engine` | `buck2`, `bazel` or `cargo`, for rules only one of them has. |

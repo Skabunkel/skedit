@@ -53,6 +53,8 @@ category(
 rule(
     call = "cxx_library",
     kind = "library",
+    # Whoever uses the library can include what these have.
+    passes_on = ["exported_deps"],
     files = {"code": "srcs", "header": "raw_headers"},
     engine = "buck2",
 )
@@ -76,6 +78,8 @@ rule(
 rule(
     call = "cc_library",
     kind = "library",
+    # Whoever uses the library can include what these have.
+    passes_on = ["deps"],
     files = {"code": "srcs", "header": "hdrs"},
     engine = "bazel",
 )

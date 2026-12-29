@@ -3,6 +3,7 @@
 
 use crate::app::{Act, App};
 use crate::commands::Cmd;
+use crate::dialogs::Dialog;
 use crate::doc::Doc;
 use crate::icons;
 use crate::panel::Slot;
@@ -12,19 +13,27 @@ use eframe::egui::{
     Align, Color32, Context, CursorIcon, Layout, RichText, ScrollArea, Sense, Ui, pos2, vec2,
 };
 use skedit_core::check::{self, Check, Trouble};
-use skedit_core::findings::{self, Edit, Finding, Severity, Text, Unit};
+use skedit_core::findings::{self, Edit, Finding, Severity, Text, Unit, Way};
+use skedit_core::links;
 use skedit_core::lsp::Diagnostic;
 use skedit_core::refactor::Action;
-use skedit_core::workspace::Workspace;
+use skedit_core::workspace::{Label, Workspace};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Who found something, for when they look again.
 const SERVER: &str = "language server";
+const LINKS: &str = "build graph";
+
+/// How long to wait after a key before looking at what it links to.
+const REST: Duration = Duration::from_millis(250);
+
+/// Larger files are looked at when they are saved.
+const LARGE: u64 = 1 << 20;
 
 struct Run {
     check: Check,
@@ -48,6 +57,8 @@ pub struct Checks {
     pub trouble: BTreeMap<String, Trouble>,
     /// What has been looked at since the folder was opened.
     seen: HashSet<String>,
+    /// The file and the change its links were looked at for, or when they will be.
+    linked: Option<(PathBuf, u64, Option<Instant>)>,
 }
 
 /// Something that can be done about a finding.
@@ -56,6 +67,8 @@ pub enum Remedy {
     Page(String),
     /// What a language server proposes. It may not say how until asked.
     Server(Box<Action>),
+    /// A change to the project.
+    Way(Way),
 }
 
 pub struct Offer {
@@ -175,6 +188,35 @@ impl Checks {
         self.tidy();
     }
 
+    /// Takes in what is known about the links in all files, as they were saved.
+    pub fn take_links(&mut self, found: Vec<Finding>, docs: &[Doc]) {
+        let dirty =
+            |p: &Path| docs.iter().any(|d| d.path.as_deref() == Some(p) && d.buffer.is_dirty());
+        for (path, all) in &mut self.found {
+            if !dirty(path) {
+                all.retain(|e| e.by != LINKS);
+            }
+        }
+        for f in found.into_iter().filter(|f| !dirty(&f.path)) {
+            if let Some(d) = docs.iter().find(|d| d.path.as_ref() == Some(&f.path)) {
+                self.clock.insert(f.path.clone(), d.buffer.clock());
+            }
+            let all = self.found.entry(f.path.clone()).or_default();
+            all.push(Entry { by: LINKS.into(), it: f });
+        }
+        self.linked = None;
+        self.tidy();
+    }
+
+    /// Whether nothing in the files of `from` links to `to`. With `shared`, targets in
+    /// one package have one list of dependencies.
+    pub fn is_unused(&self, from: &Label, to: &Label, shared: bool) -> bool {
+        let same =
+            |l: &Label| l == from || (shared && l.package == from.package && l.cell == from.cell);
+        let is = |w: &Way| matches!(w, Way::Drop { from: f, to: t } if t == to && same(f));
+        self.found.values().flatten().any(|e| e.by == LINKS && e.it.ways.iter().any(is))
+    }
+
     fn tidy(&mut self) {
         self.found.retain(|_, all| !all.is_empty());
         for all in self.found.values_mut() {
@@ -187,9 +229,24 @@ impl Checks {
         let all = self.found.get(path).map_or(&[][..], Vec::as_slice);
         let checked: HashSet<(u64, &str)> =
             all.iter().filter(|e| e.by != SERVER).map(|e| (e.it.line, e.it.rule())).collect();
+        // That something is missing is said once, by who knows best what it means.
+        let wrong: HashSet<u64> = all
+            .iter()
+            .filter(|e| e.by != LINKS && e.it.severity == Severity::Error)
+            .map(|e| e.it.line)
+            .collect();
         all.iter()
             .filter(move |e| e.by != SERVER || !checked.contains(&(e.it.line, e.it.rule())))
+            .filter(move |e| {
+                e.by != LINKS || e.it.code != links::NOT_FOUND || !wrong.contains(&e.it.line)
+            })
             .map(|e| &e.it)
+    }
+
+    /// What can be done about links, also when a server says what is wrong.
+    fn of_links(&self, path: &Path) -> impl Iterator<Item = &Finding> {
+        let all = self.found.get(path).into_iter().flatten();
+        all.filter(|e| e.by == LINKS).map(|e| &e.it)
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Finding> {
@@ -224,16 +281,69 @@ fn from_server(path: &Path, d: &Diagnostic, at: impl Fn(u32, u32) -> u64) -> Fin
         message: d.message.clone(),
         link: d.link.clone(),
         fixes: vec![],
+        ways: vec![],
+    }
+}
+
+/// What a way out is called in the list.
+fn title(way: &Way, several: bool) -> String {
+    match way {
+        Way::Depend { from, to, users } => {
+            let who = if several { format!(" to {from}") } else { String::new() };
+            let users = if *users { ", for its users too" } else { "" };
+            format!("Add dependency on {to}{who}{users}")
+        }
+        Way::Drop { to, .. } => format!("Remove the dependency on {to}"),
+        Way::Create { path, .. } => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("Create {name}")
+        }
+        Way::Package { name, .. } => format!("Look for {name}…"),
     }
 }
 
 impl App {
+    /// Looks at what the open file includes and imports, once someone stops typing.
+    fn look_at_links(&mut self) {
+        let Some(ws) = &self.ws else { return };
+        let Some(d) = self.docs.get_mut(self.active) else { return };
+        let (Some(path), Some(l)) = (d.path.clone(), d.language.clone()) else { return };
+        if l.syntax.links.is_empty() || d.buffer.len() > LARGE {
+            return;
+        }
+        let now = d.buffer.revision;
+        match &self.checks.linked {
+            Some((p, r, None)) if *p == path && *r == now => return,
+            Some((p, r, Some(since))) if *p == path && *r == now => {
+                if let Some(left) = REST.checked_sub(since.elapsed()) {
+                    return self.ctx.request_repaint_after(left);
+                }
+            }
+            // The first look at a file does not have to wait.
+            Some((p, ..)) if *p == path => {
+                self.checks.linked = Some((path, now, Some(Instant::now())));
+                return self.ctx.request_repaint_after(REST);
+            }
+            _ => {}
+        }
+        let Some(o) = d.outline() else { return };
+        let found = self.symbols.shelf.look(ws, &path, &l, &o);
+        self.checks.linked = Some((path.clone(), now, None));
+        self.checks.clock.insert(path.clone(), d.buffer.clock());
+        let all = self.checks.found.entry(path).or_default();
+        // What nobody uses is not about one file.
+        all.retain(|e| e.by != LINKS || e.it.code == links::UNUSED);
+        all.extend(found.into_iter().map(|it| Entry { by: LINKS.into(), it }));
+        self.checks.tidy();
+    }
+
     pub fn poll_checks(&mut self) {
         if self.checks.follow(&self.docs) {
             self.checks.seen.clear();
             self.looked_at = None;
         }
         self.hear_servers();
+        self.look_at_links();
         let done = self.checks.run.as_ref().and_then(|r| r.done.try_recv().ok());
         if let Some(result) = done
             && let Some(run) = self.checks.run.take()
@@ -381,6 +491,36 @@ impl App {
                 });
             }
         }
+        let links: Vec<Finding> = self.checks.of_links(&path).filter(on_line).cloned().collect();
+        for f in &links {
+            let mut who: Vec<_> = f
+                .ways
+                .iter()
+                .map(|w| match w {
+                    Way::Depend { from, .. } | Way::Drop { from, .. } => from,
+                    Way::Create { to, .. } | Way::Package { to, .. } => to,
+                })
+                .collect();
+            who.dedup();
+            for w in &f.ways {
+                let note = match w {
+                    Way::Create { path, .. } => ws.relative(path.parent().unwrap_or(Path::new(""))),
+                    Way::Package { to, .. } => {
+                        let from = ws.target(to).and_then(|(_, t)| ws.registry(t));
+                        from.map_or(String::new(), |p| p.name.clone())
+                    }
+                    _ => String::new(),
+                };
+                out.push(Offer {
+                    text: title(w, who.len() > 1),
+                    note,
+                    what: Remedy::Way(w.clone()),
+                    rank: 0,
+                });
+            }
+        }
+        // A change to the project says more than one to the text.
+        out.sort_by_key(|o| !matches!(o.what, Remedy::Way(_)));
         // One edit for all of them, as far as they stay out of each other's way.
         let sure = findings::sure(self.checks.of(&path));
         if sure.len() > 1 {
@@ -451,6 +591,14 @@ impl App {
             }
             Remedy::Page(url) => self.browse(&url),
             Remedy::Server(a) => self.do_action(&a),
+            Remedy::Way(Way::Package { to, name }) => {
+                let ws = self.ws.as_ref();
+                let from = ws.and_then(|ws| ws.registry(ws.target(&to)?.1)).cloned();
+                self.dialog = from.map(|f| Dialog::find_package(f, to, &name));
+            }
+            Remedy::Way(w) => {
+                self.try_run(|ws| w.plan(ws).unwrap_or_else(|| Err("nothing to do".into())));
+            }
         }
     }
 }
@@ -623,6 +771,7 @@ mod tests {
             message: code.into(),
             link: String::new(),
             fixes: vec![],
+            ways: vec![],
         }
     }
 
@@ -661,6 +810,33 @@ mod tests {
         docs[0].buffer = Buffer::from_bytes(b"other\n".to_vec());
         assert!(c.follow(&docs));
         assert_eq!(c.all().count(), 0);
+    }
+
+    #[test]
+    fn links_give_way_to_errors_but_can_still_be_fixed() {
+        let link = |code: &str| Finding {
+            severity: Severity::Hint,
+            ways: vec![Way::Create { to: Label::parse("//a:a", &here()), path: "/y".into() }],
+            ..finding(8..13, code)
+        };
+        fn here() -> Label {
+            Label { cell: String::new(), package: String::new(), name: String::new() }
+        }
+        let error = Finding { severity: Severity::Error, ..finding(8..13, "pp_file_not_found") };
+        let (mut c, d) = setup(vec![(SERVER, error)]);
+        let mut docs = [d];
+        c.take_links(vec![link(links::NOT_FOUND)], &docs);
+        assert_eq!(c.all().count(), 1);
+        assert_eq!(c.of_links(Path::new("/x.rs")).count(), 1);
+        c.take_links(vec![link(links::MISSING)], &docs);
+        assert_eq!(c.all().count(), 2);
+        // What was saved says nothing about what was typed since.
+        docs[0].apply(&[Edit { at: 0..0, text: "x".into() }]);
+        c.take_links(vec![], &docs);
+        assert_eq!(c.all().count(), 2);
+        docs[0].undo();
+        c.take_links(vec![], &docs);
+        assert_eq!(c.all().count(), 1);
     }
 
     #[test]

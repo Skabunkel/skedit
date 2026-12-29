@@ -251,6 +251,32 @@ pub fn remove(s: &str, section: &str, name: &str) -> Option<String> {
     Some(out)
 }
 
+/// Where a section says `name`, however it is written.
+pub fn place(s: &str, section: &str, name: &str) -> Option<Range<usize>> {
+    let mut want = path(section);
+    want.push(name);
+    let mut at = 0;
+    let mut here: Vec<&str> = Vec::new();
+    while let Some(all) = statement(s, at) {
+        at = all.end;
+        let text = &s[all.clone()];
+        if text.starts_with('[') {
+            here = path(text.trim_matches(['[', ']']));
+            if here.starts_with(&want) {
+                return Some(all.start..all.start + text.trim_end().len());
+            }
+            continue;
+        }
+        let Some((key, _)) = pair(s, all) else { continue };
+        let mut place = here.clone();
+        place.extend(path(&s[key.clone()]));
+        if place.starts_with(&want) {
+            return Some(key.start..key.start + s[key].trim_end().len());
+        }
+    }
+    None
+}
+
 /// Puts something on a list of strings, on a line of its own when the others are.
 /// None when there is no such list.
 pub fn add_to_list(s: &str, list: &[&str], item: &str) -> Option<String> {

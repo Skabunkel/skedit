@@ -88,3 +88,12 @@ define(kind = "variable", match = "<type> <group>? const? (*|&)? (*|&)? <name> (
 define(kind = "variable", match = "> (*|&)? <name> (=|,|))", head_of = "function")
 define(kind = "field", match = "<name> (;|=|[)", body_of = "struct")
 define(kind = "constant", match = "<name>", body_of = "enum")
+
+# ---- What comes from elsewhere
+
+# `<x.h>` can be the system's, so only `"x.h"` has to be somewhere here.
+link(
+    match = "(#include|#import) <string>",
+    to = ["{{dir}}/{{string}}", "{{headers}}/{{string}}"],
+    must = "\"",
+)

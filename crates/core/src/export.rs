@@ -10,7 +10,7 @@ use crate::json::{Json, obj};
 use crate::ops::write_atomic;
 use crate::packages;
 use crate::template::{Kind, Language, ident};
-use crate::workspace::{Target, Workspace, join};
+use crate::workspace::{Label, Project, Target, Workspace, join, reach};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,13 +61,36 @@ fn attr<'a>(t: &'a Target, name: &str) -> &'a [String] {
     t.attrs.get(name).map_or(&[], Vec::as_slice)
 }
 
-fn index(ws: &Workspace) -> HashMap<String, (&str, &Target)> {
-    ws.targets().map(|(p, t)| (t.label.to_string(), (p.dir.as_str(), t))).collect()
+/// The folders, from the root, where a target looks for headers. The `public` ones
+/// are for whoever uses it as well.
+pub(crate) fn include_dirs(p: &Project, t: &Target, public: bool) -> Vec<String> {
+    let names: &[&str] = match public {
+        true => &["public_include_directories", "public_system_include_directories", "includes"],
+        false => &["include_directories", "includes"],
+    };
+    let listed =
+        names.iter().flat_map(|a| attr(t, a)).filter_map(|d| cargo::tidy(&join(&p.dir, d)));
+    let mut out: Vec<String> = listed.collect();
+    if public {
+        // `header_namespace = ""` means headers go by their path in the package.
+        if attr(t, "header_namespace").iter().any(String::is_empty) {
+            out.push(p.dir.clone());
+        }
+        // From the package, or from the root with a `/` in front.
+        out.extend(attr(t, "strip_include_prefix").iter().filter_map(
+            |s| match s.strip_prefix('/') {
+                Some(s) => cargo::tidy(s),
+                None => cargo::tidy(&join(&p.dir, s)),
+            },
+        ));
+    }
+    out
 }
 
 /// One entry per C or C++ file, with the include paths its target would get.
 pub fn compile_commands(ws: &Workspace) -> Json {
-    let all = index(ws);
+    let all: HashMap<&Label, &Target> = ws.targets().map(|(_, t)| (&t.label, t)).collect();
+    let projects: HashMap<&Label, &Project> = ws.targets().map(|(p, t)| (&t.label, p)).collect();
     let mut out = Vec::new();
     for (p, t) in ws.targets() {
         let Some(lang) = ws.template(t).and_then(|t| {
@@ -78,28 +101,20 @@ pub fn compile_commands(ws: &Workspace) -> Json {
         let compiler = if lang.name == "C" { "cc" } else { "c++" };
         let mut args: Vec<String> = vec![compiler.into()];
         args.extend(lang.lsp_flags.iter().cloned());
-        let mut include = |dir: PathBuf| {
-            let flag = format!("-I{}", dir.display());
+        let mut include = |dir: &str| {
+            let flag = format!("-I{}", ws.root.join(dir).display());
             if !args.contains(&flag) {
                 args.push(flag);
             }
         };
-        for a in ["include_directories", "includes"] {
-            attr(t, a).iter().for_each(|d| include(ws.root.join(&p.dir).join(d)));
-        }
-        for l in ws.closure(&t.label) {
-            let Some((dir, d)) = all.get(&l.to_string()) else { continue };
-            for a in ["public_include_directories", "public_system_include_directories", "includes"]
-            {
-                attr(d, a).iter().for_each(|i| include(ws.root.join(dir).join(i)));
-            }
-            // `header_namespace = ""` means headers go by their path in the package.
-            if attr(d, "header_namespace").iter().any(String::is_empty) {
-                include(ws.root.join(dir));
+        include_dirs(p, t, false).iter().for_each(|d| include(d));
+        for l in reach(&all, &t.label) {
+            if let (Some(p), Some(d)) = (projects.get(&l), all.get(&l)) {
+                include_dirs(p, d, true).iter().for_each(|d| include(d));
             }
         }
         // Both build systems let you include by path from the root.
-        include(ws.root.clone());
+        include("");
         for a in ["compiler_flags", "copts", "preprocessor_flags"] {
             args.extend(attr(t, a).iter().filter(|f| !f.contains("$(")).cloned());
         }
@@ -118,7 +133,7 @@ pub fn compile_commands(ws: &Workspace) -> Json {
 }
 
 /// The file a Rust crate starts from, by the same rules buck2 uses.
-fn crate_root(t: &Target) -> Option<String> {
+pub(crate) fn crate_root(t: &Target) -> Option<String> {
     if let [root] = attr(t, "crate_root") {
         return Some(root.clone());
     }
@@ -133,6 +148,14 @@ fn crate_root(t: &Target) -> Option<String> {
         .map(|s| s.path.clone())
 }
 
+/// What code calls a library, where that is not up to whoever uses it.
+pub(crate) fn crate_name(t: &Target) -> String {
+    match attr(t, "crate") {
+        [name] => name.replace('-', "_"),
+        _ => ident(&t.label.name),
+    }
+}
+
 pub fn rust_project(ws: &Workspace) -> Json {
     let is_rust = |t: &Target| {
         let langs = ws.template(t).map_or(&[][..], |t| &t.languages);
@@ -143,10 +166,6 @@ pub fn rust_project(ws: &Workspace) -> Json {
         .filter(|(_, t)| is_rust(t))
         .filter_map(|(p, t)| Some((p.dir.as_str(), t, crate_root(t)?)))
         .collect();
-    let crate_name = |t: &Target| match attr(t, "crate") {
-        [name] => name.clone(),
-        _ => ident(&t.label.name),
-    };
     let ids: HashMap<String, usize> =
         crates.iter().enumerate().map(|(i, (_, t, _))| (t.label.to_string(), i)).collect();
     // Ours come first, then everything from crates.io.

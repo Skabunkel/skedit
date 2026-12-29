@@ -59,7 +59,7 @@ line, and the colours stay as they were.
 |---|---|
 | `ske syntax show <file>` | Every token, and which rule made it. In the editor: "Why this colour?" |
 | `ske syntax test <file or folder>...` | Checks examples. |
-| `ske syntax names <file>` | What it finds in a file, as a tree. |
+| `ske syntax names <file>` | What it finds in a file, as a tree, and what the file links to. |
 | `ske syntax graph <name>` | Who defines a name, who uses it, and what it uses. |
 
 An example is a normal file. What you expect goes in a comment below the line:
@@ -159,6 +159,41 @@ between do not matter:
 | `<any>` | Anything up to what comes next, without leaving the brackets. |
 | `^` | The next one is the first on its line. |
 | `x?`, `(a\|b)` | Maybe, or one of these. |
+
+### `link`: something comes from elsewhere
+
+```python
+link(
+    match = "@import ( <string> )",
+    to = ["{{dir}}/{{string}}", "{{headers}}/{{string}}"],
+    must = True,
+)
+```
+
+| | |
+|---|---|
+| `match` | What it looks like, in the same patterns. The first `<name>`, `<path>` or `<string>` is what it links to. |
+| `to` | Places to look. The first where it exists wins. |
+| `must` | Whether something is wrong when it is nowhere. `"\""` means only when it is in those quotes: `"x.h"` has to be somewhere here, `<x.h>` can be the system's. |
+| `known` | Names that come with the language, like `std`. |
+| `unless` | Patterns. A file with one of these in it can get the name in some other way, so the link says nothing there. |
+
+A place is a path, or one of two that are not:
+
+| | |
+|---|---|
+| `{{dir}}/x`, `{{project}}/x`, `{{root}}/x` | Next to this file, in its project, in the workspace. |
+| `{{headers}}/x` | Where the build files say there are headers, of this target and of all others. |
+| `library:{{name}}` | A library or package, by what code calls it. |
+| `label:{{string}}` | A file by its label: `//rules:defs.bzl`. |
+
+`{{name}}`, `{{path}}` and `{{string}}` are what was found. In `{{path}}`, `.` and `::`
+became `/`. `{{stem}}` is the name of this file without its extension.
+
+What a link leads to is in a target, and this file is in one too. When the one does not
+depend on the other, skedit offers to add that. A dependency is "not used" when all
+files of a target are in languages with links and none of them leads there. The order
+matters: of two links that begin at the same place, the first in the file counts.
 
 ## Kinds
 

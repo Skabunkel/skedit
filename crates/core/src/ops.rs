@@ -10,7 +10,7 @@ use crate::glob;
 use crate::manifest;
 use crate::starlark::BuildFile;
 use crate::template::{Category, Kind, Module, Templates, fill, ident};
-use crate::workspace::{Label, Project, Target, Workspace, has_ext, join, slashed};
+use crate::workspace::{Label, Project, Target, Workspace, deps_in, has_ext, join, slashed};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -909,7 +909,7 @@ fn rename_packages(d: &mut Draft, from: &Path, to: &Path) -> Res<()> {
     for p in &ws.projects {
         for t in &p.targets {
             let here = Label { name: String::new(), ..t.label.clone() };
-            let deps = t.rule.as_ref().map_or("deps", |(_, r)| &r.deps);
+            let deps = deps_in(t.rule.as_ref().map(|(_, r)| r));
             let fix = |raw: &str| {
                 if !raw.contains("//") {
                     return None;
@@ -927,8 +927,11 @@ fn rename_packages(d: &mut Draft, from: &Path, to: &Path) -> Res<()> {
             };
             let name = &t.label.name;
             let n = d.edit_build(&p.build_file, |f| {
-                Ok(f.replace_in_list(name, deps, &fix)?
-                    + f.replace_in_list(name, "visibility", &door)?)
+                let mut n = f.replace_in_list(name, "visibility", &door)?;
+                for attr in &deps {
+                    n += f.replace_in_list(name, attr, &fix)?;
+                }
+                Ok(n)
             })?;
             if n > 0 {
                 d.note(format!("{} updated", t.label));
@@ -939,6 +942,11 @@ fn rename_packages(d: &mut Draft, from: &Path, to: &Path) -> Res<()> {
 }
 
 pub fn add_dep(ws: &Workspace, from: &Label, to: &Label) -> Res<Plan> {
+    add_dep_for(ws, from, to, false)
+}
+
+/// The same. With `users`, whoever uses `from` gets to use `to` as well.
+pub fn add_dep_for(ws: &Workspace, from: &Label, to: &Label, users: bool) -> Res<Plan> {
     let (p, t) = need(ws, from)?;
     if t.deps.iter().any(|x| x.label == *to) {
         return Err(format!("{from} already depends on {to}"));
@@ -953,7 +961,9 @@ pub fn add_dep(ws: &Workspace, from: &Label, to: &Label) -> Res<Plan> {
     let from = NewDep {
         label: from.clone(),
         build_file: p.build_file.clone(),
-        attr: rule.map_or("deps".into(), |r| r.deps.clone()),
+        attr: rule.map_or("deps".into(), |r| {
+            r.passes_on.first().filter(|_| users).unwrap_or(&r.deps).clone()
+        }),
         accepts: rule.map_or(vec![Kind::Library, Kind::Other], |r| r.deps_on.clone()),
     };
     d.add_dep(&from, to)?;
@@ -978,9 +988,10 @@ pub fn remove_dep(ws: &Workspace, from: &Label, to: &Label) -> Res<Plan> {
         let odd = || format!("cannot tell where {} says that", d.show(&p.build_file));
         return if gone { Ok(d.finish()) } else { Err(odd()) };
     }
-    let attr = t.rule.as_ref().map_or("deps", |(_, r)| &r.deps);
+    let attrs = deps_in(t.rule.as_ref().map(|(_, r)| r));
     let n = d.edit_build(&p.build_file, |f| {
-        f.remove_from_list(&from.name, attr, &|v| raws.contains(&v))
+        let one = |a: &&str| f.remove_from_list(&from.name, a, &|v| raws.contains(&v));
+        attrs.iter().map(one).sum::<Result<usize, _>>()
     })?;
     if n == 0 {
         return Err(format!(
@@ -1242,10 +1253,12 @@ pub fn remove_target(ws: &Workspace, label: &Label, force: bool, delete: bool) -
     let mut d = Draft::new(ws);
     for u in users {
         let (up, _) = need(ws, &u.label)?;
-        let attr = u.rule.as_ref().map_or("deps", |(_, r)| &r.deps);
+        let attrs = deps_in(u.rule.as_ref().map(|(_, r)| r));
         let raws: Vec<_> = u.deps.iter().filter(|x| x.label == *label).map(|x| &x.raw).collect();
         d.edit_build(&up.build_file, |f| {
-            f.remove_from_list(&u.label.name, attr, &|v| raws.iter().any(|r| *r == v))
+            let gone = |v: &str| raws.iter().any(|r| *r == v);
+            let one = |a: &&str| f.remove_from_list(&u.label.name, a, &gone);
+            attrs.iter().map(one).sum::<Result<usize, _>>()
         })?;
         d.note(format!("{} no longer depends on {label}", u.label));
     }
@@ -1286,12 +1299,15 @@ pub fn rename_target(ws: &Workspace, label: &Label, name: &str) -> Res<Plan> {
     let new = Label { name: name.into(), ..label.clone() };
     for u in ws.dependents(label) {
         let (up, _) = need(ws, &u.label)?;
-        let attr = u.rule.as_ref().map_or("deps", |(_, r)| &r.deps);
+        let attrs = deps_in(u.rule.as_ref().map(|(_, r)| r));
         let fix = |raw: &str| {
             let hit = u.deps.iter().any(|x| x.raw == raw && x.label == *label);
             hit.then(|| new.from_package(&u.label))
         };
-        d.edit_build(&up.build_file, |f| f.replace_in_list(&u.label.name, attr, &fix))?;
+        d.edit_build(&up.build_file, |f| {
+            let one = |a: &&str| f.replace_in_list(&u.label.name, a, &fix);
+            attrs.iter().map(one).sum::<Result<usize, _>>()
+        })?;
         d.note(format!("{} updated", u.label));
     }
     d.edit_build(&p.build_file, |f| f.set_str(&label.name, "name", name))?;

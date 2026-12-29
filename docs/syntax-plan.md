@@ -1,14 +1,16 @@
 # Plan: a syntax service for any language
 
-Status, 29 December 2026: steps 0 to 4 are built, and most of step 5. How to write a
+Status, 29 December 2026: steps 0 to 4 and 6 are built, and most of step 5. How to write a
 syntax file is in [syntax.md](syntax.md); sharing and checkers are in
 [templates.md](templates.md). The rest is still a proposal. See
 [In what order](#in-what-order).
 
-Two things came out differently than written below. skedit does not ask GitHub on its own
+Three things came out differently than written below. skedit does not ask GitHub on its own
 when nobody knows a file: that would tell GitHub what you open. It is one click, on
 "Plain text" in the status bar. And the commands are `ske template find` and
 `ske template add`, next to what was there, with `ske language` as another name for them.
+And a link to a package is `library:{{name}}`, because our own libraries are found the
+same way. Adding the import line for a name (`add_link`) is not built.
 
 ## In short
 
@@ -465,7 +467,7 @@ Each step is useful by itself. Sizes compare them with each other: S, M, L.
 | 3, built | **Findings.** The type, `checker`, clippy through buck2, fixes on `Alt+Enter`, Problems tab. | M | Saving a file shows clippy's marks, and `Alt+Enter` turns `len() == 0` into `is_empty()` |
 | 4, built | **More from servers.** Colours by meaning, their fixes, references, rename, outline, inlay hints, sending only changes. | M | A mutable variable looks different in Rust, and rename works across files |
 | 5, mostly built | **Names.** `define`, the index, outline and go to definition without a server, better completion. | L | All of that works in a language with only a syntax file |
-| 6 | **Links.** `link`, joined with the build graph, "Add dependency", unused dependencies. | M | Including a header from a target you do not depend on offers to add it, in C, with or without clangd |
+| 6, built | **Links.** `link`, joined with the build graph, "Add dependency", unused dependencies. | M | Including a header from a target you do not depend on offers to add it, in C, with or without clangd |
 | 7 | **Your own hints**, and `ske syntax serve` for other editors. | M | A hint in a shared syntax file marks and fixes code |
 
 You said to start with syntax files and sharing, so that is the order. Steps 1 and 3 do

@@ -28,6 +28,14 @@ pub struct Syntax {
     /// Blocks are lines further in, and not brackets.
     pub indented: bool,
     pub defines: Vec<Define>,
+    pub links: Vec<LinkRule>,
+}
+
+impl Syntax {
+    /// Whether it says anything about what names mean.
+    pub fn has_names(&self) -> bool {
+        !self.defines.is_empty() || !self.links.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +93,37 @@ pub struct Define {
     /// Only between the name and the body of one of these, as parameters are.
     pub head_of: Vec<String>,
 }
+
+/// What it looks like when a file uses something from elsewhere.
+#[derive(Clone, Debug)]
+pub struct LinkRule {
+    pub line: usize,
+    pub shape: Shape,
+    /// Places to look, best first: `{{headers}}/{{string}}`.
+    pub to: Vec<String>,
+    /// Something is wrong when it is in none of them.
+    pub must: Must,
+    /// These come with the language.
+    pub known: Vec<String>,
+    /// A file with one of these in it can get the name some other way.
+    pub unless: Vec<Shape>,
+}
+
+/// When something that is linked to has to be there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Must {
+    Always,
+    /// When it is in these quotes.
+    In(char),
+    Never,
+}
+
+/// What can be filled in in the places of a link.
+const HOLES: [&str; 8] = ["name", "path", "string", "dir", "stem", "project", "root", "headers"];
+
+/// Places that are not a path start with one of these.
+pub const LIBRARY: &str = "library:";
+pub const LABEL: &str = "label:";
 
 impl Class {
     const NAMES: [(&str, Class); 19] = [
@@ -367,6 +406,38 @@ impl Syntax {
                     };
                     let (body_of, head_of) = (words(&mut a, "body_of")?, words(&mut a, "head_of")?);
                     s.defines.push(Define { line, kind, shape, public_if, body, body_of, head_of });
+                }
+                "link" => {
+                    let text = a.need("match")?;
+                    let shape = Shape::new(&text).map_err(|e| at(format!("\"{text}\": {e}")))?;
+                    if !shape.catches() {
+                        let e = "has no <name>, <path> or <string> in it";
+                        return Err(at(format!("\"{text}\" {e}")));
+                    }
+                    let to = words(&mut a, "to")?;
+                    if to.is_empty() {
+                        return Err(at("a link needs `to`: a list of places to look".into()));
+                    }
+                    let all = to.iter().flat_map(|t| holes(t));
+                    if let Some(h) = all.into_iter().find(|h| !HOLES.contains(&h.as_str())) {
+                        let e = format!("there is no {{{{{h}}}}}. There is: {}", HOLES.join(", "));
+                        return Err(at(e));
+                    }
+                    let must = match a.take("must") {
+                        None | Some(Value::Bool(false)) => Must::Never,
+                        Some(Value::Bool(true)) => Must::Always,
+                        Some(Value::Str(s)) if s.chars().count() == 1 => {
+                            Must::In(s.chars().next().expect("there is one"))
+                        }
+                        Some(_) => return a.wrong("must", "True, False or a quote"),
+                    };
+                    let known = words(&mut a, "known")?;
+                    let unless = words(&mut a, "unless")?;
+                    let unless = unless
+                        .iter()
+                        .map(|u| Shape::new(u).map_err(|e| at(format!("\"{u}\": {e}"))));
+                    let unless = unless.collect::<Res<_>>()?;
+                    s.links.push(LinkRule { line, shape, to, must, known, unless });
                 }
                 other => {
                     warnings.push(at(format!("`{other}()` is unknown, skipped")));
