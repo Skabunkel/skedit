@@ -14,12 +14,14 @@ use eframe::egui::{
 use skedit_core::check::{self, Check, Trouble};
 use skedit_core::findings::{self, Edit, Finding, Severity, Text, Unit};
 use skedit_core::lsp::Diagnostic;
+use skedit_core::refactor::Action;
 use skedit_core::workspace::Workspace;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 /// Who found something, for when they look again.
 const SERVER: &str = "language server";
@@ -52,12 +54,16 @@ pub struct Checks {
 pub enum Remedy {
     Edit(Vec<Edit>),
     Page(String),
+    /// What a language server proposes. It may not say how until asked.
+    Server(Box<Action>),
 }
 
 pub struct Offer {
     pub text: String,
     pub note: String,
     pub what: Remedy,
+    /// Low ones go first.
+    pub rank: u8,
 }
 
 /// The list that Alt+Enter opens.
@@ -66,6 +72,8 @@ pub struct Fixing {
     pub selected: usize,
     /// The tab, cursor and change it was opened for.
     pub at: (usize, u64, (u64, u64)),
+    /// The server was asked too, and since when.
+    pub wait: Option<(i64, Instant)>,
 }
 
 impl Checks {
@@ -369,6 +377,7 @@ impl App {
                     text: x.title.clone(),
                     note: rule(f),
                     what: Remedy::Edit(x.edits.clone()),
+                    rank: 0,
                 });
             }
         }
@@ -380,6 +389,7 @@ impl App {
                 text: format!("Do all {n} safe fixes in this file"),
                 note: String::new(),
                 what: Remedy::Edit(edits),
+                rank: 2,
             });
         }
         let text = if near.is_empty() || d.plain {
@@ -398,6 +408,7 @@ impl App {
                     text: format!("Ignore {} here", rule(f)),
                     note: e.text.trim().to_string(),
                     what: Remedy::Edit(vec![e]),
+                    rank: 4,
                 });
             }
             if !f.link.is_empty() {
@@ -405,6 +416,7 @@ impl App {
                     text: format!("Read about {}", rule(f)),
                     note: f.source.clone(),
                     what: Remedy::Page(f.link.clone()),
+                    rank: 4,
                 });
             }
         }
@@ -415,13 +427,14 @@ impl App {
 
     pub fn quick_fix(&mut self) {
         let offers = self.offers();
+        let wait = self.ask_actions();
         let Some(d) = self.docs.get(self.active) else { return };
-        if offers.is_empty() {
+        if offers.is_empty() && wait.is_none() {
             return self.say("Nothing to fix here");
         }
         let at = (self.active, d.cursor, d.buffer.clock());
         self.completing = None;
-        self.fixing = Some(Fixing { offers, selected: 0, at });
+        self.fixing = Some(Fixing { offers, selected: 0, at, wait });
         self.focus_editor = true;
     }
 
@@ -437,6 +450,7 @@ impl App {
                 }
             }
             Remedy::Page(url) => self.browse(&url),
+            Remedy::Server(a) => self.do_action(&a),
         }
     }
 }

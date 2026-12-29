@@ -36,6 +36,13 @@ from! {
 }
 
 impl Json {
+    /// An object with one more entry.
+    pub fn with(self, key: &str, value: Json) -> Json {
+        let Json::Obj(mut all) = self else { return self };
+        all.push((key.into(), value));
+        Json::Obj(all)
+    }
+
     /// Member lookup that never fails: missing things are `Null`.
     pub fn get(&self, key: &str) -> &Json {
         match self {

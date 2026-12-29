@@ -155,7 +155,7 @@ impl Text {
     }
 
     /// A line without its end.
-    fn line(&self, n: u64) -> &str {
+    pub fn line(&self, n: u64) -> &str {
         let n = n as usize;
         let Some(&start) = self.lines.get(n) else { return "" };
         let end = self.lines.get(n + 1).copied().unwrap_or(self.text.len());

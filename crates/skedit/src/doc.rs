@@ -1,9 +1,11 @@
 //! An open file: its text, the cursor, and everything a keypress can do to it.
 
+use crate::meaning::Meaning;
 use skedit_core::buffer::{Buffer, char_len};
 use skedit_core::findings::Edit;
 use skedit_core::highlight::{By, Class, Highlighter, Spans, State, Token};
 use skedit_core::lsp;
+use skedit_core::meaning::Style;
 use skedit_core::template::{Language, Templates};
 use skedit_core::tree::{self, Outline};
 use std::fs;
@@ -73,6 +75,10 @@ pub struct Doc {
     pub conflict: bool,
     /// The buffer revision the language server has.
     pub sent: Option<u64>,
+    /// What the language server says the names mean.
+    pub meaning: Meaning,
+    /// The lines on screen.
+    pub view: Range<u64>,
     last_typed: Option<(Instant, u64)>,
     /// The buffer revision and number of lines breakpoints were last matched to.
     pub seen: Option<(u64, u64)>,
@@ -167,6 +173,8 @@ impl Doc {
             stamp: None,
             conflict: false,
             sent: None,
+            meaning: Meaning::default(),
+            view: 0..0,
             last_typed: None,
             seen: None,
         }
@@ -179,6 +187,7 @@ impl Doc {
         self.highlighter = l.filter(|_| on).map(|l| Highlighter::new(&l.syntax).with(all));
         self.told = false;
         self.outline = None;
+        self.meaning.forget();
         self.forget_colors();
     }
 
@@ -461,12 +470,15 @@ impl Doc {
         self.outline.as_ref().map(|(_, o)| o.clone())
     }
 
-    pub fn colors(&self, line: u64, text: &str) -> Spans {
+    /// How to draw a line. `exact` means that `text` is what is in the file, byte
+    /// for byte.
+    pub fn colors(&self, line: u64, text: &str, exact: bool) -> Vec<(Range<usize>, Style)> {
         let mut spans = Spans::new();
         if let (Some(h), Some(s)) = (&self.highlighter, self.states.get(line as usize)) {
             h.line(*s, text, &mut spans);
         }
-        spans
+        let start = if exact { self.buffer.line_start(line) } else { u64::MAX / 2 };
+        self.meaning.paint(start, text, spans)
     }
 
     // ---- moving

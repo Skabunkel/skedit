@@ -58,6 +58,7 @@ pub fn class(c: Class) -> Color32 {
         Class::Preproc => AMBER,
         Class::Heading | Class::Strong => CORAL_SOFT,
         Class::Property => rgb(0xd6cfc4),
+        Class::Parameter => rgb(0xe0bfa6),
         Class::Escape => AMBER,
         Class::Emphasis => TEXT,
         Class::Link => rgb(0x9eb2c2),

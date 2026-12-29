@@ -27,15 +27,15 @@ pub struct Symbols {
 }
 
 /// The word somebody points at.
-struct Word {
-    name: String,
-    at: u32,
-    member: bool,
+pub struct Word {
+    pub name: String,
+    pub at: u32,
+    pub member: bool,
     /// It is defined right here.
-    def: Option<u32>,
+    pub def: Option<u32>,
 }
 
-fn word_at(o: &Outline, at: u64) -> Option<Word> {
+pub fn word_at(o: &Outline, at: u64) -> Option<Word> {
     let at = at as u32;
     let near =
         |start: u32, name: u32| (start..=start + o.names[name as usize].len() as u32).contains(&at);
@@ -144,7 +144,7 @@ impl App {
         let Some(w) = word_at(&o, at) else { return self.say("There is no name here") };
         // Whoever is there already wants to know the other direction.
         if w.def.is_some() {
-            return self.uses_of(at);
+            return self.find_uses(at);
         }
         let d = &self.docs[self.active];
         if let Some(i) = o.resolve(&w.name, w.at, w.member) {
@@ -176,7 +176,7 @@ impl App {
         self.go_or_pick(format!("Definitions of {}", w.name), places);
     }
 
-    /// Lists where a name is used.
+    /// Lists where a name is used, as far as names tell.
     pub fn uses_of(&mut self, at: u64) {
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let Some(o) = d.outline() else {
@@ -248,6 +248,9 @@ impl App {
     pub fn symbols_here(&mut self) {
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let Some(o) = d.outline() else {
+            if self.ask_symbols() {
+                return;
+            }
             return self.say("The syntax of this file says nothing about names");
         };
         let mut all: Vec<&Def> = o.defs.iter().filter(|d| o.shared(d)).collect();

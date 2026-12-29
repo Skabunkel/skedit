@@ -21,6 +21,7 @@ pub enum Class {
     Function,
     Macro,
     Property,
+    Parameter,
     String,
     Escape,
     Number,

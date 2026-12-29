@@ -14,6 +14,8 @@ use eframe::egui::{
 use skedit_core::dap::Breakpoint;
 use skedit_core::findings::Severity;
 use skedit_core::highlight::Class;
+use skedit_core::meaning::Style;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Room for breakpoints, left of the line numbers.
@@ -67,16 +69,30 @@ pub struct Out {
 struct Row {
     /// Offset of the first character in `galley`.
     start: u64,
+    /// For every character in `galley`. Those of hints are where the hint is.
     offs: Vec<u32>,
+    /// The text without hints, if there are any.
+    bare: Option<String>,
     galley: Arc<Galley>,
     /// Where `galley` begins, from the left edge of the line.
     x: f32,
 }
 
 impl Row {
+    /// Where the cursor goes, which is in front of a hint.
     fn x_of(&self, at: u64) -> f32 {
         let rel = at.saturating_sub(self.start).min(u64::from(u32::MAX)) as u32;
-        let i = self.offs.partition_point(|&o| o < rel).min(self.offs.len() - 1);
+        self.x_at(self.offs.partition_point(|&o| o < rel))
+    }
+
+    /// Where the text at a place starts, which is after a hint.
+    fn x_from(&self, at: u64) -> f32 {
+        let rel = at.saturating_sub(self.start).min(u64::from(u32::MAX)) as u32;
+        self.x_at(self.offs.partition_point(|&o| o <= rel).saturating_sub(1))
+    }
+
+    fn x_at(&self, char: usize) -> f32 {
+        let i = char.min(self.offs.len() - 1);
         self.x + self.galley.pos_from_cursor(CCursor::new(i)).left()
     }
 
@@ -95,6 +111,24 @@ struct Layout<'a> {
 }
 
 impl Layout<'_> {
+    fn format(&self, s: Style) -> TextFormat {
+        let class = s.class.unwrap_or(Class::Text);
+        let color = theme::class(class);
+        let line =
+            |on: bool| if on { Stroke::new(1.0, color.gamma_multiply(0.6)) } else { Stroke::NONE };
+        TextFormat {
+            italics: matches!(class, Class::Comment | Class::Emphasis),
+            underline: line(s.changes),
+            strikethrough: line(s.old),
+            ..TextFormat::simple(self.font.clone(), color)
+        }
+    }
+
+    fn hint(&self) -> TextFormat {
+        let font = theme::mono((self.font.size * 0.86).round());
+        TextFormat { valign: egui::Align::Center, ..TextFormat::simple(font, theme::FAINT) }
+    }
+
     fn row(&self, doc: &Doc, line: u64) -> Row {
         let (start, end) = (doc.buffer.line_start(line), doc.buffer.line_end(line));
         let long = end - start > LONG_LINE;
@@ -111,20 +145,55 @@ impl Layout<'_> {
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         job.break_on_newline = false;
-        let format =
-            |color, italics| TextFormat { italics, ..TextFormat::simple(self.font.clone(), color) };
-        let spans = if long { vec![] } else { doc.colors(line, &d.text) };
+        let exact = d.text.len() as u64 == to - from;
+        let mut spans = if long { vec![] } else { doc.colors(line, &d.text, exact) };
         if spans.is_empty() {
-            job.append(&d.text, 0.0, format(theme::TEXT, false));
+            spans.push((0..d.text.len(), Style::default()));
         }
-        for (r, class) in spans {
-            let italics = matches!(class, Class::Comment | Class::Emphasis);
-            job.append(&d.text[r], 0.0, format(theme::class(class), italics));
+        let hints = if long || !exact { &[] } else { doc.meaning.hints(start..end) };
+        let hinted = !hints.is_empty();
+        let mut hints = hints.iter().peekable();
+        let (mut offs, mut chars) = (Vec::new(), 0);
+        for (r, style) in spans {
+            let format = self.format(style);
+            let mut put = |job: &mut LayoutJob, offs: &mut Vec<u32>, part: Range<usize>| {
+                if part.is_empty() {
+                    return;
+                }
+                let text = &d.text[part];
+                job.append(text, 0.0, format.clone());
+                if hinted {
+                    let n = text.chars().count();
+                    offs.extend_from_slice(&d.offs[chars..chars + n]);
+                    chars += n;
+                }
+            };
+            let mut at = r.start;
+            // A hint between two words belongs to the first.
+            while let Some((h, text)) = hints.next_if(|h| (h.0 - start) as usize <= r.end) {
+                let h = (h - start) as usize;
+                if h < at || !d.text.is_char_boundary(h) {
+                    continue;
+                }
+                put(&mut job, &mut offs, at..h);
+                job.append(text, 0.0, self.hint());
+                offs.extend(text.chars().map(|_| h as u32));
+                at = h;
+            }
+            put(&mut job, &mut offs, at..r.end);
         }
+        let bare = hinted.then_some(d.text);
+        let offs = if hinted {
+            offs.push((to - from) as u32);
+            offs
+        } else {
+            d.offs
+        };
         let galley = self.ui.painter().layout_job(job);
         Row {
             start: from,
-            offs: d.offs,
+            offs,
+            bare,
             galley,
             x: (from - start) as f32 * self.char_w * f32::from(u8::from(long)),
         }
@@ -212,6 +281,8 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
     let shown = (text.height() / row_h) as u64 + 2;
     let last = (first + shown).min(doc.buffer.lines());
     doc.prepare_colors(last);
+    doc.view = first..last;
+    doc.meaning.follow(&doc.buffer);
     let top = doc.top;
     let y_of = |line: u64| text.top() + (rows_h(line) - top) as f32;
     let rows: Vec<(u64, Row)> = (first..last).map(|n| (n, l.row(doc, n))).collect();
@@ -312,24 +383,30 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
             p.rect_filled(whole, 0, Color32::from_rgb(0x22, 0x1d, 0x1a));
         }
         if let Some((needle, fold)) = look.needle.filter(|(s, _)| !s.is_empty()) {
+            let hay = r.bare.as_deref().unwrap_or(r.galley.text());
             let (hay, find) = match fold {
-                true => (r.galley.text().to_ascii_lowercase(), needle.to_ascii_lowercase()),
-                false => (r.galley.text().to_string(), needle.to_string()),
+                true => (hay.to_ascii_lowercase(), needle.to_ascii_lowercase()),
+                false => (hay.to_string(), needle.to_string()),
             };
+            let mut own = std::borrow::Cow::Borrowed(&r.offs);
+            if r.bare.is_some() {
+                own.to_mut().dedup();
+            }
             for (i, _) in hay.match_indices(&find) {
-                let chars = hay[..i].chars().count();
-                let at = |c: usize| r.x + r.galley.pos_from_cursor(CCursor::new(c)).left();
-                tp.rect_filled(band(at(chars), at(chars + find.chars().count())), 2, theme::MATCH);
+                let from = hay[..i].chars().count();
+                let at = |c: usize| r.start + u64::from(own[c.min(own.len() - 1)]);
+                let to = from + find.chars().count();
+                tp.rect_filled(band(r.x_from(at(from)), r.x_of(at(to))), 2, theme::MATCH);
             }
         }
         if sel.start <= end && sel.end > start && !sel.is_empty() {
-            let a = if sel.start > start { r.x_of(sel.start) } else { 0.0 };
+            let a = if sel.start > start { r.x_from(sel.start) } else { 0.0 };
             // Selected line breaks show as a sliver after the text.
             let b = if sel.end <= end { r.x_of(sel.end) } else { r.x_of(end) + char_w * 0.6 };
             tp.rect_filled(band(a, b), 0, theme::SELECTION);
         }
         for at in brackets.iter().flat_map(|(a, b)| [*a, *b]).filter(|b| (start..end).contains(b)) {
-            let b = band(r.x_of(at), r.x_of(at + 1));
+            let b = band(r.x_from(at), r.x_of(at + 1));
             tp.rect_stroke(
                 b.shrink2(vec2(0.0, 2.0)),
                 2,
@@ -346,7 +423,7 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
             }
             let a = if d.lines.start() == n { d.at.start } else { start };
             let b = if d.lines.end() == n { d.at.end } else { end };
-            let (a, b) = (r.x_of(a), r.x_of(b));
+            let (a, b) = (r.x_from(a), r.x_of(b));
             wave(&tp, x0 + a, x0 + b.max(a + char_w), y + row_h - 3.0, color_of(d.severity));
         }
         let color = match worst {

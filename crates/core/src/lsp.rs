@@ -5,11 +5,14 @@
 
 pub use crate::findings::Severity;
 use crate::json::{Json, NULL, obj};
+use crate::meaning::{self, Hint, KINDS, Legend, MODIFIERS, Token};
+use crate::refactor::{self, Action, Edits, Symbol};
 use crate::wire::{self, frame};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +32,8 @@ pub struct Diagnostic {
     pub source: String,
     pub code: String,
     pub link: String,
+    /// As it came. Some servers only offer a fix when they get it back.
+    pub raw: Json,
 }
 
 #[derive(Clone, Debug)]
@@ -60,9 +65,49 @@ pub enum Event {
         id: i64,
         items: Vec<Completion>,
     },
-    /// The request came back with nothing to show.
+    /// What the names in a file mean.
+    Tokens {
+        id: i64,
+        tokens: Vec<Token>,
+    },
+    Hints {
+        id: i64,
+        hints: Vec<Hint>,
+    },
+    /// Everything that uses a name.
+    Uses {
+        id: i64,
+        places: Vec<(PathBuf, Pos)>,
+    },
+    Symbols {
+        id: i64,
+        symbols: Vec<Symbol>,
+    },
+    Actions {
+        id: i64,
+        actions: Vec<Action>,
+    },
+    /// An action that came without its edits, now complete.
+    Resolved {
+        id: i64,
+        action: Action,
+    },
+    Renamed {
+        id: i64,
+        edits: Edits,
+    },
+    /// The server wants this done, as part of a command we asked it to run. It
+    /// waits for [`Client::applied`].
+    Apply {
+        id: Json,
+        edits: Edits,
+    },
+    /// Colours and hints may be different now.
+    Refresh,
+    /// The request came back with nothing to show, and maybe a reason.
     Nothing {
         id: i64,
+        why: String,
     },
     /// It is gone, and this is why.
     Exited(String),
@@ -74,12 +119,62 @@ enum Ask {
     Hover,
     Definition,
     Completion,
+    Tokens,
+    Hints,
+    Uses,
+    Symbols,
+    Actions,
+    Resolve,
+    Rename,
+    Command,
+}
+
+/// What a server can do.
+#[derive(Clone, Debug, Default)]
+pub struct Can {
+    /// Take changes instead of whole files.
+    pub changes: bool,
+    pub tokens: bool,
+    pub hints: bool,
+    pub uses: bool,
+    pub symbols: bool,
+    pub actions: bool,
+    pub resolve: bool,
+    pub rename: bool,
+    /// The commands it runs itself.
+    pub commands: Vec<String>,
+    legend: Legend,
+}
+
+impl Can {
+    fn read(c: &Json) -> Can {
+        // `true`, or an object with details.
+        let has = |k| !matches!(c.get(k), Json::Null | Json::Bool(false));
+        let sync = c.get("textDocumentSync");
+        let commands = c.path("executeCommandProvider/commands").arr();
+        Can {
+            changes: sync.num().or_else(|| sync.get("change").num()) == Some(2.0),
+            tokens: !matches!(
+                c.path("semanticTokensProvider/full"),
+                Json::Null | Json::Bool(false)
+            ),
+            hints: has("inlayHintProvider"),
+            uses: has("referencesProvider"),
+            symbols: has("documentSymbolProvider"),
+            actions: has("codeActionProvider"),
+            resolve: *c.path("codeActionProvider/resolveProvider") == Json::Bool(true),
+            rename: has("renameProvider"),
+            commands: commands.iter().filter_map(|c| Some(c.str()?.to_string())).collect(),
+            legend: Legend::read(c.path("semanticTokensProvider/legend")),
+        }
+    }
 }
 
 struct Shared {
     pending: Mutex<HashMap<i64, Ask>>,
     out: Sender<Vec<u8>>,
     utf8: Mutex<bool>,
+    can: OnceLock<Can>,
     /// Messages held back until the server is initialised.
     held: Mutex<Option<Vec<Vec<u8>>>>,
 }
@@ -88,9 +183,17 @@ pub struct Client {
     child: Child,
     shared: Arc<Shared>,
     pub events: Receiver<Event>,
-    next_id: i64,
-    versions: HashMap<PathBuf, i64>,
+    files: HashMap<PathBuf, File>,
 }
+
+/// An open file, the way the server knows it.
+struct File {
+    version: i64,
+    text: String,
+}
+
+/// No two servers get the same, so an answer always fits one question.
+static NEXT: AtomicI64 = AtomicI64::new(1);
 
 pub fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
@@ -124,7 +227,7 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
     Some(if cfg!(windows) { text.trim_start_matches('/').into() } else { text.into() })
 }
 
-fn pos(j: &Json) -> Pos {
+pub(crate) fn pos(j: &Json) -> Pos {
     let n = |k| j.get(k).num().unwrap_or(0.0) as u32;
     Pos { line: n("line"), col: n("character") }
 }
@@ -160,6 +263,7 @@ impl Client {
                 pending: Mutex::new(HashMap::from([(0, Ask::Initialize)])),
                 out: wire.out,
                 utf8: Mutex::new(false),
+                can: OnceLock::new(),
                 held: Mutex::new(Some(vec![])),
             })
         });
@@ -167,6 +271,8 @@ impl Client {
 
         let folder = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let plain = || obj([("dynamicRegistration", false.into())]);
+        let names = |all: &[&str]| Json::Arr(all.iter().map(|n| (*n).into()).collect());
+        let refresh = || obj([("refreshSupport", true.into())]);
         let markup = || Json::Arr(vec!["plaintext".into(), "markdown".into()]);
         let params = obj([
             ("processId", (std::process::id() as usize).into()),
@@ -188,6 +294,21 @@ impl Client {
                     ("offsetEncoding", vec!["utf-8".into(), "utf-16".into()].into()),
                     ("window", obj([("workDoneProgress", true.into())])),
                     (
+                        "workspace",
+                        obj([
+                            ("applyEdit", true.into()),
+                            (
+                                "workspaceEdit",
+                                obj([
+                                    ("documentChanges", true.into()),
+                                    ("resourceOperations", names(&["create", "rename"])),
+                                ]),
+                            ),
+                            ("semanticTokens", refresh()),
+                            ("inlayHint", refresh()),
+                        ]),
+                    ),
+                    (
                         "textDocument",
                         obj([
                             ("synchronization", obj([("didSave", true.into())])),
@@ -197,6 +318,42 @@ impl Client {
                             (
                                 "completion",
                                 obj([("completionItem", obj([("snippetSupport", false.into())]))]),
+                            ),
+                            ("references", plain()),
+                            ("inlayHint", plain()),
+                            ("rename", plain()),
+                            (
+                                "documentSymbol",
+                                obj([("hierarchicalDocumentSymbolSupport", true.into())]),
+                            ),
+                            (
+                                "semanticTokens",
+                                obj([
+                                    ("requests", obj([("full", true.into())])),
+                                    ("tokenTypes", names(&KINDS)),
+                                    ("tokenModifiers", names(&MODIFIERS)),
+                                    ("formats", names(&["relative"])),
+                                    ("augmentsSyntaxTokens", true.into()),
+                                ]),
+                            ),
+                            (
+                                "codeAction",
+                                obj([
+                                    ("isPreferredSupport", true.into()),
+                                    ("disabledSupport", true.into()),
+                                    ("dataSupport", true.into()),
+                                    ("resolveSupport", obj([("properties", names(&["edit"]))])),
+                                    (
+                                        "codeActionLiteralSupport",
+                                        obj([(
+                                            "codeActionKind",
+                                            obj([(
+                                                "valueSet",
+                                                names(&["quickfix", "refactor", "source"]),
+                                            )]),
+                                        )]),
+                                    ),
+                                ]),
                             ),
                         ]),
                     ),
@@ -210,12 +367,17 @@ impl Client {
             ("params", params),
         ]);
         let _ = shared.out.send(frame(&init));
-        Ok(Client { child: wire.child, shared, events, next_id: 1, versions: HashMap::new() })
+        Ok(Client { child: wire.child, shared, events, files: HashMap::new() })
     }
 
     /// Whether columns count bytes. Otherwise they count UTF-16 units.
     pub fn utf8(&self) -> bool {
         self.shared.utf8.lock().is_ok_and(|u| *u)
+    }
+
+    /// What it can do. Nobody knows until it is ready.
+    pub fn can(&self) -> Option<&Can> {
+        self.shared.can.get()
     }
 
     fn send(&self, msg: Json) {
@@ -233,8 +395,7 @@ impl Client {
     }
 
     fn ask(&mut self, method: &str, what: Ask, params: Json) -> i64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut p) = self.shared.pending.lock() {
             p.insert(id, what);
         }
@@ -248,11 +409,11 @@ impl Client {
     }
 
     pub fn is_open(&self, path: &Path) -> bool {
-        self.versions.contains_key(path)
+        self.files.contains_key(path)
     }
 
     pub fn open(&mut self, path: &Path, language: &str, text: &str) {
-        self.versions.insert(path.into(), 1);
+        self.files.insert(path.into(), File { version: 1, text: text.into() });
         let doc = obj([
             ("uri", uri(path).into()),
             ("languageId", language.into()),
@@ -262,11 +423,27 @@ impl Client {
         self.notify("textDocument/didOpen", obj([("textDocument", doc)]));
     }
 
+    /// Brings the server up to date, with only what is different if it can take
+    /// that.
     pub fn change(&mut self, path: &Path, text: &str) {
-        let Some(v) = self.versions.get_mut(path) else { return };
-        *v += 1;
-        let doc = obj([("uri", uri(path).into()), ("version", (*v).into())]);
-        let changes = vec![obj([("text", text.into())])];
+        let (utf8, small) = (self.utf8(), self.shared.can.get().is_some_and(|c| c.changes));
+        let Some(f) = self.files.get_mut(path) else { return };
+        if f.text == text {
+            return;
+        }
+        f.version += 1;
+        let doc = obj([("uri", uri(path).into()), ("version", f.version.into())]);
+        let change = if small {
+            let (start, old, new) = refactor::difference(&f.text, text);
+            let from = place(&f.text, Pos::default(), 0..start, utf8);
+            let to = place(&f.text, from, start..old, utf8);
+            let range = obj([("start", pos_json(from)), ("end", pos_json(to))]);
+            obj([("range", range), ("text", text[start..new].into())])
+        } else {
+            obj([("text", text.into())])
+        };
+        f.text = text.into();
+        let changes = vec![change];
         let params = obj([("textDocument", doc), ("contentChanges", changes.into())]);
         self.notify("textDocument/didChange", params);
     }
@@ -279,7 +456,7 @@ impl Client {
     }
 
     pub fn close(&mut self, path: &Path) {
-        if self.versions.remove(path).is_some() {
+        if self.files.remove(path).is_some() {
             let doc = obj([("uri", uri(path).into())]);
             self.notify("textDocument/didClose", obj([("textDocument", doc)]));
         }
@@ -310,6 +487,70 @@ impl Client {
     pub fn complete(&mut self, path: &Path, p: Pos) -> i64 {
         self.ask("textDocument/completion", Ask::Completion, Self::at(path, p))
     }
+
+    pub fn tokens(&mut self, path: &Path) -> i64 {
+        let doc = obj([("uri", uri(path).into())]);
+        let params = obj([("textDocument", doc)]);
+        self.ask("textDocument/semanticTokens/full", Ask::Tokens, params)
+    }
+
+    /// Hints for the lines from the first to the second place.
+    pub fn hints(&mut self, path: &Path, from: Pos, to: Pos) -> i64 {
+        self.ask("textDocument/inlayHint", Ask::Hints, Self::range(path, from, to))
+    }
+
+    fn range(path: &Path, from: Pos, to: Pos) -> Json {
+        let range = obj([("start", pos_json(from)), ("end", pos_json(to))]);
+        obj([("textDocument", obj([("uri", uri(path).into())])), ("range", range)])
+    }
+
+    /// Asks who uses a name, and where it is defined if `define`.
+    pub fn uses(&mut self, path: &Path, p: Pos, define: bool) -> i64 {
+        let params =
+            Self::at(path, p).with("context", obj([("includeDeclaration", define.into())]));
+        self.ask("textDocument/references", Ask::Uses, params)
+    }
+
+    pub fn symbols(&mut self, path: &Path) -> i64 {
+        let params = obj([("textDocument", obj([("uri", uri(path).into())]))]);
+        self.ask("textDocument/documentSymbol", Ask::Symbols, params)
+    }
+
+    /// Asks what can be done here, given what is wrong here.
+    pub fn actions(&mut self, path: &Path, from: Pos, to: Pos, wrong: Vec<Json>) -> i64 {
+        let context = obj([("diagnostics", wrong.into()), ("triggerKind", 1i64.into())]);
+        let params = Self::range(path, from, to).with("context", context);
+        self.ask("textDocument/codeAction", Ask::Actions, params)
+    }
+
+    pub fn resolve(&mut self, a: &Action) -> i64 {
+        self.ask("codeAction/resolve", Ask::Resolve, a.raw.clone())
+    }
+
+    /// Runs a command of the server. What it changes comes as [`Event::Apply`].
+    pub fn command(&mut self, name: &str, args: Json) -> i64 {
+        let params = obj([("command", name.into()), ("arguments", args)]);
+        self.ask("workspace/executeCommand", Ask::Command, params)
+    }
+
+    pub fn applied(&self, id: Json, ok: bool) {
+        let result = obj([("applied", ok.into())]);
+        self.send(obj([("jsonrpc", "2.0".into()), ("id", id), ("result", result)]));
+    }
+
+    pub fn rename(&mut self, path: &Path, p: Pos, name: &str) -> i64 {
+        let params = Self::at(path, p).with("newName", name.into());
+        self.ask("textDocument/rename", Ask::Rename, params)
+    }
+}
+
+/// Where one ends up after reading `part` of a text, starting at `from`.
+fn place(text: &str, from: Pos, part: std::ops::Range<usize>, utf8: bool) -> Pos {
+    let part = &text[part];
+    let lines = part.bytes().filter(|b| *b == b'\n').count() as u32;
+    let last = &part[part.rfind('\n').map_or(0, |i| i + 1)..];
+    let len = if utf8 { last.len() } else { last.encode_utf16().count() } as u32;
+    Pos { line: from.line + lines, col: if lines == 0 { from.col + len } else { len } }
 }
 
 impl Drop for Client {
@@ -329,6 +570,9 @@ fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
     };
     let params = msg.get("params");
     if !id.is_null() {
+        if method == "workspace/applyEdit" {
+            return vec![Event::Apply { id: id.clone(), edits: Edits::read(params.get("edit")) }];
+        }
         // The server wants something from us. We have no settings and accept
         // everything else, which keeps servers happy.
         let result = match method {
@@ -339,6 +583,9 @@ fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
         };
         let reply = obj([("jsonrpc", "2.0".into()), ("id", id.clone()), ("result", result)]);
         let _ = s.out.send(frame(&reply));
+        if matches!(method, "workspace/semanticTokens/refresh" | "workspace/inlayHint/refresh") {
+            return vec![Event::Refresh];
+        }
         return vec![];
     }
     match method {
@@ -359,6 +606,7 @@ fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
                     c => c.str().unwrap_or_default().to_string(),
                 },
                 link: d.path("codeDescription/href").str().unwrap_or_default().to_string(),
+                raw: d.clone(),
             };
             vec![Event::Diagnostics(
                 path,
@@ -381,12 +629,20 @@ fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
 
 fn answer(s: &Shared, id: i64, ask: Ask, msg: &Json) -> Vec<Event> {
     let r = msg.get("result");
+    let nothing = || {
+        let why = msg.path("error/message").str().unwrap_or_default();
+        vec![Event::Nothing { id, why: why.lines().next().unwrap_or_default().into() }]
+    };
+    if !msg.get("error").is_null() && !matches!(ask, Ask::Initialize) {
+        return nothing();
+    }
     match ask {
         Ask::Initialize => {
             if !msg.get("error").is_null() {
                 let why = msg.path("error/message").str().unwrap_or("it refused to start");
                 return vec![Event::Exited(why.into())];
             }
+            let _ = s.can.set(Can::read(r.get("capabilities")));
             let encoding = r.path("capabilities/positionEncoding").str();
             let encoding = encoding.or_else(|| r.get("offsetEncoding").str());
             if let Ok(mut u) = s.utf8.lock() {
@@ -407,18 +663,13 @@ fn answer(s: &Shared, id: i64, ask: Ask, msg: &Json) -> Vec<Event> {
         }
         Ask::Hover => {
             let text = hover_text(r.get("contents"));
-            vec![if text.is_empty() { Event::Nothing { id } } else { Event::Hover { id, text } }]
+            if text.is_empty() { nothing() } else { vec![Event::Hover { id, text }] }
         }
         Ask::Definition => {
-            // A Location, a LocationLink, or a list of either.
-            let first = r.arr().first().unwrap_or(r);
-            let (target, range) = match first.get("targetUri") {
-                Json::Null => (first.get("uri"), first.get("range")),
-                t => (t, first.get("targetSelectionRange")),
-            };
-            match target.str().and_then(path_of) {
-                Some(path) => vec![Event::Definition { id, path, pos: pos(range.get("start")) }],
-                None => vec![Event::Nothing { id }],
+            // One, or a list.
+            match refactor::place(r.arr().first().unwrap_or(r)) {
+                Some((path, pos)) => vec![Event::Definition { id, path, pos }],
+                None => nothing(),
             }
         }
         Ask::Completion => {
@@ -441,12 +692,26 @@ fn answer(s: &Shared, id: i64, ask: Ask, msg: &Json) -> Vec<Event> {
             };
             let mut items: Vec<Completion> = list.arr().iter().filter_map(one).collect();
             items.sort_by(|a, b| a.sort.cmp(&b.sort));
-            vec![if items.is_empty() {
-                Event::Nothing { id }
-            } else {
-                Event::Completions { id, items }
-            }]
+            if items.is_empty() { nothing() } else { vec![Event::Completions { id, items }] }
         }
+        Ask::Tokens => {
+            let data = r.get("data").arr();
+            let tokens = s.can.get().map(|c| c.legend.tokens(data)).unwrap_or_default();
+            vec![Event::Tokens { id, tokens }]
+        }
+        Ask::Hints => vec![Event::Hints { id, hints: meaning::hints(r) }],
+        Ask::Uses => {
+            let places = r.arr().iter().filter_map(refactor::place).collect();
+            vec![Event::Uses { id, places }]
+        }
+        Ask::Symbols => vec![Event::Symbols { id, symbols: refactor::symbols(r) }],
+        Ask::Actions => vec![Event::Actions { id, actions: refactor::actions(r) }],
+        Ask::Resolve => match refactor::action(r) {
+            Some(action) => vec![Event::Resolved { id, action }],
+            None => nothing(),
+        },
+        Ask::Rename => vec![Event::Renamed { id, edits: Edits::read(r) }],
+        Ask::Command => vec![],
     }
 }
 
@@ -474,6 +739,17 @@ mod tests {
         assert_eq!(uri(p), there);
         assert_eq!(path_of(&uri(p)).as_deref(), Some(p));
         assert_eq!(path_of("untitled:x"), None);
+    }
+
+    #[test]
+    fn places_in_both_units() {
+        let t = "ab\n😀å c\nd";
+        let at = |i, utf8| place(t, Pos::default(), 0..i, utf8);
+        assert_eq!(at(9, true), Pos { line: 1, col: 6 });
+        assert_eq!(at(9, false), Pos { line: 1, col: 3 });
+        let from = at(3, false);
+        assert_eq!(place(t, from, 3..10, false), Pos { line: 1, col: 4 });
+        assert_eq!(place(t, from, 3..t.len(), true), Pos { line: 2, col: 1 });
     }
 
     #[test]

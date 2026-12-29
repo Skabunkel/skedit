@@ -276,8 +276,8 @@ impl App {
         match c {
             Save | CloseTab | Undo | Redo | Find | Replace | FormatDocument | ToggleComment
             | SelectAll | SelectLine | DuplicateLine | MoveLineUp | MoveLineDown | Indent
-            | Dedent | GoToLine | GoToDefinition | FindUses | GoToSymbol | WhyColour | Complete
-            | NextTab | PrevTab => doc.is_some(),
+            | Dedent | GoToLine | GoToDefinition | FindUses | Rename | GoToSymbol | WhyColour
+            | Complete | NextTab | PrevTab => doc.is_some(),
             SaveAll => self.docs.iter().any(|d| d.buffer.is_dirty()),
             CloseFolder | QuickOpen | GoToAnySymbol | ViewFiles | ViewProjects | ViewBuild
             | ViewDebug | ToggleSidebar | ToggleAllFiles | Refresh => self.folder.is_some(),
@@ -760,6 +760,7 @@ impl App {
         }
         let can =
             [Cmd::GoToDefinition, Cmd::FormatDocument, Cmd::ToggleComment].map(|c| self.can(c));
+        let picks = self.picks_fixes();
         let Some(d) = self.docs.get_mut(self.active) else { return };
         let found = d.path.iter().flat_map(|p| self.checks.of(p));
         let marks: Vec<Mark> = found
@@ -784,8 +785,7 @@ impl App {
             font_size: self.settings.font_size,
             marks: &marks,
             needle: self.find.open.then_some((self.find.needle.as_str(), !self.find.exact_case)),
-            popup: self.fixing.is_some()
-                || self.completing.as_ref().is_some_and(|c| !c.shown.is_empty()),
+            popup: picks || self.completing.as_ref().is_some_and(|c| !c.shown.is_empty()),
         };
         let path = d.path.clone();
         let selected = d.has_selection();
@@ -804,6 +804,9 @@ impl App {
             }
             if entry(ui, Cmd::FindUses, can[0]) {
                 acts.push(Act::Cmd(Cmd::FindUses));
+            }
+            if entry(ui, Cmd::Rename, can[0]) {
+                acts.push(Act::Cmd(Cmd::Rename));
             }
             menu_line(ui);
             if item(ui, MenuItem::plain("Cut").key("Ctrl+X".into()).enabled(selected)) {
@@ -848,6 +851,7 @@ impl App {
         if let Some(at) = out.jump {
             self.definition_at(at);
         }
+        self.renaming_box(ui, &out);
         self.fixes(ui, &out);
         self.completions(ui, &out);
         self.hovering(ui, &out);
@@ -860,14 +864,75 @@ impl App {
         }
     }
 
+    /// Where a new name goes, right under the old one.
+    fn renaming_box(&mut self, ui: &Ui, out: &editor::Out) {
+        let d = self.docs.get(self.active);
+        let now = d.map(|d| (self.active, d.cursor, d.buffer.clock()));
+        let Some(r) = self.renaming.as_mut() else { return };
+        if now != Some(r.at) || out.scrolled || self.dialog.is_some() || self.palette.is_some() {
+            self.renaming = None;
+            return;
+        }
+        let screen = ui.ctx().content_rect();
+        let width = 300.0;
+        let at = out.cursor + vec2(-12.0, 3.0);
+        let at = pos2(at.x.min(screen.right() - width - 24.0), at.y.min(screen.bottom() - 90.0));
+        let frame = Frame::new()
+            .fill(theme::RAISED)
+            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .corner_radius(8)
+            .inner_margin(8);
+        let area = Area::new(Id::unique("rename")).order(Order::Foreground).fixed_pos(at);
+        let left = area.show(ui.ctx(), |ui| {
+            frame
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    let edit = TextEdit::singleline(&mut r.new)
+                        .font(theme::mono(13.0))
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY);
+                    let mut shown = edit.show(ui);
+                    if !r.shown {
+                        r.shown = true;
+                        shown.response.request_focus();
+                        let all = egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(r.old.chars().count()),
+                        );
+                        shown.state.cursor.set_char_range(Some(all));
+                        shown.state.store(ui.ctx(), shown.response.id);
+                    }
+                    let doubt = !r.doubt.is_empty();
+                    let (text, color) = match doubt {
+                        true => (r.doubt.as_str(), theme::AMBER),
+                        false => ("Enter renames it everywhere", theme::FAINT),
+                    };
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
+                    shown.response.lost_focus()
+                })
+                .inner
+        });
+        if left.inner {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.accept_rename();
+            } else {
+                self.focus_editor |= ui.input(|i| i.key_pressed(Key::Escape));
+                self.renaming = None;
+            }
+        }
+    }
+
     /// The list that Alt+Enter opens.
     fn fixes(&mut self, ui: &Ui, out: &editor::Out) {
+        let holds = self.holds_fixes();
         let Some(f) = &mut self.fixing else { return };
         let d = self.docs.get(self.active);
         let same = d.is_some_and(|d| f.at == (self.active, d.cursor, d.buffer.clock()));
         let n = f.offers.len();
         match out.popup_key {
             _ if !same || out.scrolled || out.response.lost_focus() => self.fixing = None,
+            Some(k) if holds && k != PopupKey::Close => {}
             Some(PopupKey::Accept) => {
                 let n = f.selected;
                 self.accept_fix(n);
@@ -877,7 +942,7 @@ impl App {
             Some(PopupKey::Up) => f.selected = (f.selected + n - 1) % n,
             None => {}
         }
-        let Some(f) = &self.fixing else { return };
+        let Some(f) = self.fixing.as_ref().filter(|_| !holds) else { return };
         let rows: Vec<(&str, &str)> =
             f.offers.iter().map(|o| (o.text.as_str(), o.note.as_str())).collect();
         let at = out.cursor + vec2(-12.0, 3.0);
@@ -962,6 +1027,7 @@ impl App {
         let Some((at, pos)) = out
             .hover
             .filter(|_| self.completing.is_none() && self.fixing.is_none())
+            .filter(|_| self.renaming.is_none() && self.palette.is_none())
             .filter(|_| self.dialog.is_none() && !out.scrolled)
         else {
             self.hover = Hover::default();
@@ -969,9 +1035,10 @@ impl App {
         };
         let Some(d) = self.docs.get(self.active) else { return };
         let word = d.word_at(at);
-        let same = self.hover.at.is_some_and(|(w, _, _)| w == word.start);
+        let of = d.buffer.revision;
+        let same = self.hover.of == of && self.hover.at.is_some_and(|(w, _, _)| w == word.start);
         if !same {
-            self.hover = Hover { at: Some((word.start, pos, now)), id: None, text: None };
+            self.hover = Hover { of, at: Some((word.start, pos, now)), id: None, text: None };
         }
         let Some((_, pos, since)) = self.hover.at else { return };
         let wait = 0.45 - (now - since);

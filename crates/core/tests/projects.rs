@@ -160,6 +160,24 @@ fn rust_files_are_declared_by_their_parent() {
 }
 
 #[test]
+fn a_server_may_have_changed_the_names_before_the_file_moves() {
+    let mut w = world(Some(("core", "rust:library")));
+    w.add("//core", "core/src/net.rs");
+    let lib = w.read("core/src/lib.rs").replace("mod net;", "pub mod wire;");
+    w.write("core/src/lib.rs", &lib);
+    let (old, new) = (w.root.join("core/src/net.rs"), w.root.join("core/src/wire.rs"));
+    w.run(|ws| ops::rename(ws, &old, &new));
+    assert_eq!(w.read("core/src/lib.rs"), lib);
+    assert_eq!(w.sources("//core"), ["module:src/lib.rs", "module:src/wire.rs"]);
+    // And back, which is how it is undone.
+    let lib = lib.replace("wire", "net");
+    w.write("core/src/lib.rs", &lib);
+    w.run(|ws| ops::rename(ws, &new, &old));
+    assert_eq!(w.read("core/src/lib.rs"), lib);
+    assert_eq!(w.sources("//core"), ["module:src/lib.rs", "module:src/net.rs"]);
+}
+
+#[test]
 fn test_helpers_are_declared_in_the_crate_root() {
     let mut w = world(Some(("core", "rust:library")));
     w.project("core", "rust:test");

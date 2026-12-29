@@ -3,7 +3,7 @@
 use crate::doc::Doc;
 use eframe::egui::Context;
 use skedit_core::json::Json;
-use skedit_core::lsp::{Client, Diagnostic, Event};
+use skedit_core::lsp::{Can, Client, Diagnostic, Event};
 use skedit_core::template::{Language, Packages, Template, fill};
 use skedit_core::workspace::Workspace;
 use skedit_core::{export, lsp, packages};
@@ -34,6 +34,13 @@ pub struct Servers {
     learning: Option<Receiver<bool>>,
     /// Lists of packages we have asked about.
     asked: HashSet<String>,
+}
+
+/// Who said something.
+#[derive(Clone)]
+pub struct From {
+    pub utf8: bool,
+    key: String,
 }
 
 fn key(l: &Language) -> String {
@@ -80,16 +87,27 @@ impl Servers {
         if !s.client.is_open(&path) {
             let text = doc.buffer.text(0..doc.buffer.len());
             s.client.open(&path, &language_id(&lang.name), &text);
+            // Another server may still owe us an answer, but it is gone.
+            doc.meaning.again();
             doc.sent = Some(now);
         } else if doc.sent != Some(now) {
-            // Sending all of a large file on every key would be felt.
-            if doc.buffer.len() > 300_000 && ctx.input(|i| !i.events.is_empty()) {
+            // Sending all of a large file on every key would be felt. So would
+            // comparing all of a very large one.
+            let small = s.client.can().is_some_and(|c| c.changes);
+            let most = if small { 3_000_000 } else { 300_000 };
+            if doc.buffer.len() > most && ctx.input(|i| !i.events.is_empty()) {
                 ctx.request_repaint_after(Duration::from_millis(300));
                 return;
             }
             s.client.change(&path, &doc.buffer.text(0..doc.buffer.len()));
             doc.sent = Some(now);
         }
+    }
+
+    /// Whether a server has this file open.
+    pub fn knows(&self, doc: &Doc) -> bool {
+        let s = doc.language.as_ref().and_then(|l| self.running.get(&key(l)));
+        s.zip(doc.path.as_ref()).is_some_and(|(s, p)| s.client.is_open(p))
     }
 
     /// Asks about packages that someone else put on the list, like in a fresh
@@ -193,7 +211,7 @@ impl Servers {
     }
 
     /// Takes in what servers sent. Returns the parts that answer a request.
-    pub fn poll(&mut self) -> Vec<(bool, Event)> {
+    pub fn poll(&mut self) -> Vec<(From, Event)> {
         let mut out = Vec::new();
         let mut gone = Vec::new();
         for (key, s) in &mut self.running {
@@ -206,7 +224,7 @@ impl Servers {
                         self.problems.insert(path, (s.client.utf8(), list));
                     }
                     Event::Exited(why) => gone.push((key.clone(), format!("{}: {why}", s.name))),
-                    e => out.push((s.client.utf8(), e)),
+                    e => out.push((From { utf8: s.client.utf8(), key: key.clone() }, e)),
                 }
             }
         }
@@ -215,6 +233,26 @@ impl Servers {
             self.failed.insert(key, why);
         }
         out
+    }
+
+    /// Answers a server that wanted something changed.
+    pub fn applied(&self, to: &From, id: Json, ok: bool) {
+        if let Some(s) = self.running.get(&to.key) {
+            s.client.applied(id, ok);
+        }
+    }
+
+    /// Asks something not every server can answer, about the text as it is now.
+    pub fn ask_if(
+        &mut self,
+        doc: &Doc,
+        at: u64,
+        can: impl FnOnce(&Can) -> bool,
+        f: impl FnOnce(&mut Client, &Path, lsp::Pos) -> i64,
+    ) -> Option<i64> {
+        let s = self.of(doc.language.as_ref()?)?;
+        let fine = doc.sent == Some(doc.buffer.revision) && s.client.can().is_some_and(can);
+        if fine { self.ask(doc, at, f) } else { None }
     }
 
     pub fn ask(

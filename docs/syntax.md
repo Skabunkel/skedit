@@ -162,7 +162,7 @@ between do not matter:
 
 ## Kinds
 
-`text`, `keyword`, `type`, `constant`, `function`, `macro`, `property`, `string`,
+`text`, `keyword`, `type`, `constant`, `function`, `macro`, `property`, `parameter`, `string`,
 `escape`, `number`, `comment`, `punct`, `preproc`, `heading`, `strong`, `emphasis`,
 `link`, `code`.
 

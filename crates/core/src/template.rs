@@ -1019,6 +1019,8 @@ pub struct Settings {
     pub format_on_save: bool,
     /// Run clippy and its like after saving.
     pub check_on_save: bool,
+    /// Show types and the names of parameters between the code.
+    pub inlay_hints: bool,
     pub problems: Vec<String>,
 }
 
@@ -1034,6 +1036,7 @@ impl Default for Settings {
             language_servers: true,
             format_on_save: false,
             check_on_save: true,
+            inlay_hints: true,
             problems: vec![],
         }
     }
@@ -1053,6 +1056,8 @@ settings(
     format_on_save = False,
     # Run clippy and its like after saving.
     check_on_save = True,
+    # Show types and names of parameters between the code.
+    inlay_hints = True,
     # What terminals start, like [\"zsh\"]. Empty is your usual shell.
     shell = [],
 )
@@ -1091,6 +1096,9 @@ impl Settings {
             self.format_on_save = a.bool("format_on_save")?;
             if a.values.iter().any(|(k, _)| k == "check_on_save") {
                 self.check_on_save = a.bool("check_on_save")?;
+            }
+            if a.values.iter().any(|(k, _)| k == "inlay_hints") {
+                self.inlay_hints = a.bool("inlay_hints")?;
             }
             if let Some((k, _)) = a.values.first() {
                 return Err(format!("there is no setting `{k}`"));

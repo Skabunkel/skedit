@@ -66,6 +66,20 @@ In the editor, right-click things. Build files are out of sight in the project v
 whole workspace does. This works without a language server too, for any language with a [syntax file](docs/syntax.md).
 Those are small, and you can write and share them.
 
+### Changing code
+
+| | |
+|---|---|
+| `F2` | Rename what is at the cursor, in every file. For a Rust module, its file too |
+| `Shift+F12` | List what uses it |
+| `Alt+Enter` | Import a name, pull a selection out into a function, and whatever else the language server offers here |
+
+`Ctrl+Z` undoes a rename in all files at once. After a rename across files, those without other changes are saved. Without
+a language server, `F2` only does the variables in a function: nobody else can see those.
+
+An underlined name can change, like `mut` in Rust. The small grey types come from the language server; View > Types
+between the code hides them, and `inlay_hints = False` in the settings does so for good.
+
 `skedit file.rs:12` opens a file at a line and gives your terminal back. A window that has the folder open already
 takes it. For git: `git config --global core.editor "skedit --wait"`.
 

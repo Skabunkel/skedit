@@ -87,7 +87,7 @@ pub struct Define {
 }
 
 impl Class {
-    const NAMES: [(&str, Class); 18] = [
+    const NAMES: [(&str, Class); 19] = [
         ("text", Class::Text),
         ("keyword", Class::Keyword),
         ("type", Class::Type),
@@ -95,6 +95,7 @@ impl Class {
         ("function", Class::Function),
         ("macro", Class::Macro),
         ("property", Class::Property),
+        ("parameter", Class::Parameter),
         ("string", Class::String),
         ("escape", Class::Escape),
         ("number", Class::Number),

@@ -6,11 +6,12 @@ use crate::debug::{How, Running};
 use crate::dialogs::Dialog;
 use crate::doc::{self, Doc};
 use crate::graph::GraphView;
-use crate::lang::Servers;
+use crate::lang::{From, Servers};
 use crate::languages::Languages;
 use crate::launch::{self, Mailbox, Want};
 use crate::palette::{Palette, Spot};
 use crate::panel::{Panel, Slot};
+use crate::refactor::{Asked, Renaming, Wide};
 use crate::symbols::Symbols;
 use crate::theme;
 use crate::tree::Tree;
@@ -134,6 +135,8 @@ pub struct Completing {
 
 #[derive(Default)]
 pub struct Hover {
+    /// The text it is about.
+    pub of: u64,
     /// Where the pointer rests, and since when.
     pub at: Option<(u64, Pos2, f64)>,
     pub id: Option<i64>,
@@ -199,6 +202,10 @@ pub struct App {
     pub servers: Servers,
     pub checks: Checks,
     pub fixing: Option<Fixing>,
+    pub renaming: Option<Renaming>,
+    /// A question to a server about more than one place.
+    pub asked: Option<Asked>,
+    pub wide: Option<Wide>,
     /// The file that was last checked for being looked at.
     pub looked_at: Option<PathBuf>,
     pub completing: Option<Completing>,
@@ -272,6 +279,9 @@ impl App {
             servers: Servers::default(),
             checks: Checks::default(),
             fixing: None,
+            renaming: None,
+            asked: None,
+            wide: None,
             looked_at: None,
             completing: None,
             hover: Hover::default(),
@@ -430,6 +440,7 @@ impl App {
         self.servers.stop_all();
         self.checks.clear();
         self.looked_at = None;
+        (self.asked, self.wide) = (None, None);
         self.docs.retain(|d| d.buffer.is_dirty());
         self.active = 0;
         self.ws = None;
@@ -1011,14 +1022,20 @@ impl App {
                 d.buffer.poll();
             }
         }
-        for (utf8, e) in self.servers.poll() {
-            self.answer(utf8, e);
+        for (from, e) in self.servers.poll() {
+            if let Some(e) = self.hear_meaning(from.utf8, e)
+                && let Some(e) = self.hear_refactor(&from, e)
+            {
+                self.answer(&from, e);
+            }
         }
         if self.settings.language_servers
             && let (Some(ws), Some(d)) = (&self.ws, self.docs.get_mut(self.active))
         {
             self.servers.sync(&self.ctx, ws, d);
         }
+        self.catch_up();
+        self.ask_meaning();
         self.poll_search();
 
         let gained =
@@ -1062,11 +1079,20 @@ impl App {
 
     // ---- language servers
 
-    fn answer(&mut self, utf8: bool, e: Event) {
+    fn answer(&mut self, from: &From, e: Event) {
+        let utf8 = from.utf8;
         match e {
             Event::Hover { id, text } if self.hover.id == Some(id) => self.hover.text = Some(text),
             Event::Definition { id, path, pos } if self.jumping == Some(id) => {
                 self.jumping = None;
+                // Whoever is there already wants to know the other direction.
+                let at = self.jumping_from;
+                if let Some(d) = self.docs.get(self.active)
+                    && d.path.as_ref() == Some(&path)
+                    && d.offset_of(pos, utf8) == d.word_at(at).start
+                {
+                    return self.find_uses(at);
+                }
                 if self.open(&path)
                     && let Some(d) = self.doc()
                 {
@@ -1083,7 +1109,7 @@ impl App {
                     self.filter_completions();
                 }
             }
-            Event::Nothing { id } => {
+            Event::Nothing { id, .. } => {
                 if self.jumping == Some(id) {
                     self.jumping = None;
                     self.definition_by_name(self.jumping_from);
@@ -1495,8 +1521,17 @@ impl App {
             }
             Cmd::FindUses => {
                 if let Some(at) = self.doc().map(|d| d.cursor) {
-                    self.uses_of(at);
+                    self.find_uses(at);
                 }
+            }
+            Cmd::Undo | Cmd::Redo if self.undo_wide(c == Cmd::Redo) => {}
+            Cmd::Rename => self.start_rename(),
+            Cmd::InlayHints => {
+                self.settings.inlay_hints = !self.settings.inlay_hints;
+                self.say(match self.settings.inlay_hints {
+                    true => "Showing types between the code",
+                    false => "No types between the code. settings.star can make that stay",
+                });
             }
             Cmd::GoToSymbol => self.symbols_here(),
             Cmd::GoToAnySymbol => self.symbols_anywhere(),

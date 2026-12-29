@@ -34,7 +34,20 @@ background and joins them with the build graph. The editor uses it when there is
 language server, or when that has no answer (`skedit/src/symbols.rs`).
 
 **Language servers** (`core/src/lsp.rs`) get `compile_commands.json` or
-`rust-project.json`, written by `core/src/export.rs` from the build files.
+`rust-project.json`, written by `core/src/export.rs` from the build files. They only
+hear what changed in a file, if they can take that.
+
+What they say about names (`core/src/meaning.rs`) lies on top of our own colours
+(`skedit/src/meaning.rs`). It arrives late, so it moves along with the text until there
+is something newer. Drawing never waits for it. Hints are part of the drawn line but not
+of the text: every character on screen knows its place in the file, and those of a hint
+have the place of the hint.
+
+A rename or a refactoring is a list of edits (`core/src/refactor.rs`).
+`skedit/src/refactor.rs` first works out all of them and then changes anything, and only
+if no open file changed since the question. Nothing outside the workspace is touched.
+Files that move go through the same code as a rename in the project view, so the build
+files follow.
 
 **Cargo** (`core/src/cargo.rs`) workspaces look the same as the others from the outside:
 every program, library, test and example becomes a target. We read `Cargo.toml` ourselves
