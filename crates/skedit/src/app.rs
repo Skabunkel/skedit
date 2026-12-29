@@ -22,7 +22,6 @@ use skedit_core::template::{Packages, SETTINGS_EXAMPLE, Settings, Templates};
 use skedit_core::workspace::{Label, Target, Workspace, main_target};
 use skedit_core::{dirs, recent};
 use std::collections::HashMap;
-use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -288,7 +287,7 @@ impl App {
     fn open_all(&mut self, files: &[Want]) {
         for w in files {
             if w.path.is_dir() {
-                let dir = fs::canonicalize(&w.path).ok();
+                let dir = dirs::real(&w.path).ok();
                 if dir.is_none() || self.folder != dir {
                     self.open_folder(&w.path);
                 }
@@ -326,7 +325,7 @@ impl App {
         while let Some(a) = self.mailbox.as_ref().and_then(Mailbox::next) {
             self.open_all(&a.files);
             if a.waiting.is_some() {
-                let real = |w: &Want| fs::canonicalize(&w.path).unwrap_or(w.path.clone());
+                let real = |w: &Want| dirs::real(&w.path).unwrap_or(w.path.clone());
                 let files = a.files.iter().map(real).collect();
                 self.guests.push(Guest { files, stream: a.waiting });
             }
@@ -368,7 +367,7 @@ impl App {
     // ---- folders and files
 
     pub fn open_folder(&mut self, dir: &Path) {
-        let Ok(dir) = fs::canonicalize(dir) else {
+        let Ok(dir) = dirs::real(dir) else {
             return self.fail(format!("{} does not exist", dir.display()));
         };
         self.close_folder();
@@ -483,7 +482,7 @@ impl App {
     }
 
     pub fn open(&mut self, path: &Path) -> bool {
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = dirs::real(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
             self.active = i;
         } else {
@@ -548,7 +547,7 @@ impl App {
         let limit = self.plain_above();
         let d = self.docs.get_mut(i).ok_or("that file is no longer open")?;
         d.buffer.save(to).map_err(|e| e.to_string())?;
-        let path = fs::canonicalize(to).unwrap_or_else(|_| to.into());
+        let path = dirs::real(to).unwrap_or_else(|_| to.into());
         d.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         d.stamp = doc::stamp(&path);
         d.path = Some(path.clone());

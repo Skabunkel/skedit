@@ -4,6 +4,7 @@
 //! [`Session`] holds what is known about the program being debugged. Requests go
 //! out, and [`Session::poll`] works the answers in. Nothing here blocks.
 
+use crate::dirs;
 use crate::json::{Json, NULL, obj};
 use crate::wire::{self, frame};
 use std::collections::{BTreeMap, HashMap};
@@ -525,7 +526,7 @@ impl Session {
         let path = f.path("source/path").str().map(|p| {
             // `join` leaves whole paths as they are.
             let p = self.launch.dir.join(p);
-            p.canonicalize().unwrap_or(p)
+            dirs::real(&p).unwrap_or(p)
         });
         Frame {
             id: int(f.get("id")).unwrap_or(0),

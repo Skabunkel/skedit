@@ -60,7 +60,7 @@ pub fn folder_of(file: &Path) -> Option<PathBuf> {
 /// Whether a window with `folder` open is the place for all of these.
 fn fits(folder: &Path, files: &[Want]) -> bool {
     files.iter().all(|w| {
-        let path = fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
+        let path = dirs::real(&w.path).unwrap_or_else(|_| w.path.clone());
         if path.is_dir() { path == folder } else { path.starts_with(folder) }
     })
 }
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn places_in_files_are_understood() {
-        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let cwd = dirs::real(&std::env::temp_dir()).unwrap();
         let p = |a: &str| {
             let w = Want::parse(&cwd, a.as_ref());
             (w.path.strip_prefix(&cwd).unwrap().to_str().unwrap().to_string(), w.at)
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_window_takes_what_is_in_its_folder() {
-        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let dir = dirs::real(&std::env::temp_dir()).unwrap();
         let want = |p: PathBuf| Want { path: p, at: None };
         assert!(fits(&dir, &[want(dir.join("new/file.c"))]));
         assert!(fits(&dir, &[want(dir.clone())]));

@@ -469,6 +469,12 @@ mod tests {
     }
 
     #[test]
+    fn real_paths_round_trip() {
+        let p = crate::dirs::real(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(path_of(&uri(&p)), Some(p));
+    }
+
+    #[test]
     fn messages_are_framed_by_length() {
         let two = [frame(&"å".into()), frame(&obj([("a", true.into())]))].concat();
         let mut r = std::io::BufReader::new(&two[..]);

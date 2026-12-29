@@ -3,6 +3,7 @@
 //! Each one works out a [`Plan`] first and touches nothing. Applying a plan
 //! either does all of it or puts everything back.
 
+use crate::dirs;
 use crate::engine::Engine;
 use crate::glob;
 use crate::starlark::BuildFile;
@@ -122,7 +123,7 @@ pub fn resolve(cwd: &Path, path: &Path) -> PathBuf {
         }
     }
     for a in clean.ancestors() {
-        if let Ok(real) = fs::canonicalize(a) {
+        if let Ok(real) = dirs::real(a) {
             let rest = clean.strip_prefix(a).unwrap_or(Path::new(""));
             return if rest.as_os_str().is_empty() { real } else { real.join(rest) };
         }

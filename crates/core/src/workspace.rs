@@ -4,6 +4,7 @@
 //! without waiting for a daemon. The price: targets created by macros are
 //! invisible here.
 
+use crate::dirs;
 use crate::engine::{self, BuckConfig, Engine};
 use crate::glob;
 use crate::packages;
@@ -147,7 +148,7 @@ pub fn slashed(path: &Path) -> String {
 impl Workspace {
     /// Opens the workspace `dir` is part of.
     pub fn open(dir: &Path, templates: Arc<Templates>) -> Workspace {
-        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dir = dirs::real(dir).unwrap_or_else(|_| dir.to_path_buf());
         let found = engine::find_root(&dir);
         let buildable = found.is_some();
         let (root, engine) = found.unwrap_or_else(|| {
@@ -488,7 +489,7 @@ impl Workspace {
     /// Finds a target from what a person typed: a label, a folder, a project
     /// name or a target name. `cwd` is where they typed it.
     pub fn find(&self, text: &str, cwd: &Path) -> Result<(&Project, &Target), String> {
-        let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let cwd = dirs::real(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         if text.contains("//") || text.starts_with(':') {
             let package = cwd.strip_prefix(&self.root).map(slashed).unwrap_or_default();
             let (cell, package) = self.cell_and_package(&package);
@@ -506,7 +507,7 @@ impl Workspace {
                 }
             });
         }
-        let path = fs::canonicalize(cwd.join(text)).ok();
+        let path = dirs::real(&cwd.join(text)).ok();
         let as_dir = path.and_then(|p| p.strip_prefix(&self.root).ok().map(slashed));
         let by_dir = |p: &&Project| Some(&p.dir) == as_dir.as_ref();
         if let Some(p) = self.projects.iter().find(by_dir).filter(|p| !p.targets.is_empty()) {

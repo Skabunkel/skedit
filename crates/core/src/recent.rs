@@ -31,7 +31,8 @@ fn parse(text: &str) -> Vec<Recent> {
         let (name, path, opened) = (f.next()?, f.next()?, f.next()?);
         Some(Recent {
             name: unescape(name),
-            path: unescape(path).into(),
+            // Older versions wrote them down the long way.
+            path: dirs::plain(unescape(path).as_ref()),
             opened: opened.trim().parse().ok()?,
         })
     };
@@ -77,5 +78,6 @@ mod tests {
         assert_eq!(parse(&print(&all)), all);
         assert_eq!(print(&all[1..]), "x /x 5\n");
         assert!(parse("junk\n\nalso junk x").is_empty());
+        assert_eq!(parse(r"a \\?\C:\a 1")[0].path, Path::new(r"C:\a"));
     }
 }
