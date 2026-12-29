@@ -56,7 +56,12 @@ pub fn class(c: Class) -> Color32 {
         Class::Comment => rgb(0x807970),
         Class::Punct => TEXT3,
         Class::Preproc => AMBER,
-        Class::Heading => CORAL_SOFT,
+        Class::Heading | Class::Strong => CORAL_SOFT,
+        Class::Property => rgb(0xd6cfc4),
+        Class::Escape => AMBER,
+        Class::Emphasis => TEXT,
+        Class::Link => rgb(0x9eb2c2),
+        Class::Code => rgb(0x96b375),
     }
 }
 

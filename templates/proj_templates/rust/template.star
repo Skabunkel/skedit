@@ -8,6 +8,7 @@ template(
 language(
     name = "Rust",
     exts = ["rs"],
+    syntax = "rust.syntax.star",
     indent = "    ",
     lsp = ["rust-analyzer"],
     lsp_install = "rustup component add rust-analyzer",
@@ -37,25 +38,6 @@ language(
         ],
     ],
     stop_in = ["std::panicking::rust_panic", "rust_panic"],
-    line_comment = "//",
-    block_comment = ["/*", "*/"],
-    nested_comments = True,
-    long_strings = ["\"", ["r#\"", "\"#"], ["r\"", "\""]],
-    char_quote = True,
-    capitalized_types = True,
-    bang_macros = True,
-    line_starts = {"#[": "preproc", "#![": "preproc"},
-    keywords = [
-        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
-        "enum", "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match",
-        "mod", "move", "mut", "pub", "ref", "return", "self", "static", "struct",
-        "super", "trait", "type", "union", "unsafe", "use", "where", "while",
-    ],
-    types = [
-        "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize",
-        "str", "u128", "u16", "u32", "u64", "u8", "usize",
-    ],
-    constants = ["false", "true"],
 )
 
 category(

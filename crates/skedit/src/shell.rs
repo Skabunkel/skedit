@@ -272,10 +272,11 @@ impl App {
         match c {
             Save | CloseTab | Undo | Redo | Find | Replace | FormatDocument | ToggleComment
             | SelectAll | SelectLine | DuplicateLine | MoveLineUp | MoveLineDown | Indent
-            | Dedent | GoToLine | GoToDefinition | Complete | NextTab | PrevTab => doc.is_some(),
+            | Dedent | GoToLine | GoToDefinition | FindUses | GoToSymbol | WhyColour | Complete
+            | NextTab | PrevTab => doc.is_some(),
             SaveAll => self.docs.iter().any(|d| d.buffer.is_dirty()),
-            CloseFolder | QuickOpen | ViewFiles | ViewProjects | ViewBuild | ViewDebug
-            | ToggleSidebar | ToggleAllFiles | Refresh => self.folder.is_some(),
+            CloseFolder | QuickOpen | GoToAnySymbol | ViewFiles | ViewProjects | ViewBuild
+            | ViewDebug | ToggleSidebar | ToggleAllFiles | Refresh => self.folder.is_some(),
             AddPackage => self.ws.as_ref().is_some_and(|ws| {
                 let l = self.current_target();
                 l.and_then(|l| ws.registry(ws.target(&l)?.1)).is_some()
@@ -765,6 +766,9 @@ impl App {
             if entry(ui, Cmd::GoToDefinition, can[0]) {
                 acts.push(Act::Cmd(Cmd::GoToDefinition));
             }
+            if entry(ui, Cmd::FindUses, can[0]) {
+                acts.push(Act::Cmd(Cmd::FindUses));
+            }
             menu_line(ui);
             if item(ui, MenuItem::plain("Cut").key("Ctrl+X".into()).enabled(selected)) {
                 send(ui, ViewportCommand::RequestCut);
@@ -781,6 +785,9 @@ impl App {
             }
             if entry(ui, Cmd::ToggleComment, can[2]) {
                 acts.push(Act::Cmd(Cmd::ToggleComment));
+            }
+            if entry(ui, Cmd::WhyColour, can[2]) {
+                acts.push(Act::Cmd(Cmd::WhyColour));
             }
             if let Some(p) = &path {
                 menu_line(ui);

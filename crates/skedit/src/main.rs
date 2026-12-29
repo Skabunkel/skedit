@@ -19,6 +19,7 @@ mod perf;
 mod projects;
 mod shell;
 mod shells;
+mod symbols;
 mod terminal;
 mod theme;
 mod tree;

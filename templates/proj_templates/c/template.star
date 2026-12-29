@@ -8,6 +8,7 @@ template(
 language(
     name = "C",
     exts = ["c", "h"],
+    syntax = "c.syntax.star",
     # What clang-format does unless a .clang-format file says otherwise.
     indent = "  ",
     lsp = ["clangd", "--compile-commands-dir={{generated}}", "--header-insertion=never"],
@@ -27,25 +28,6 @@ language(
         ],
         ["lldb-dap"],
     ],
-    line_comment = "//",
-    block_comment = ["/*", "*/"],
-    strings = ["\""],
-    char_quote = True,
-    line_starts = {"#": "preproc"},
-    keywords = [
-        "alignas", "alignof", "auto", "break", "case", "const", "constexpr",
-        "continue", "default", "do", "else", "enum", "extern", "for", "goto", "if",
-        "inline", "register", "restrict", "return", "sizeof", "static",
-        "static_assert", "struct", "switch", "thread_local", "typedef", "typeof",
-        "union", "volatile", "while",
-    ],
-    types = [
-        "bool", "char", "double", "float", "int", "int16_t", "int32_t", "int64_t",
-        "int8_t", "intptr_t", "long", "ptrdiff_t", "short", "signed", "size_t",
-        "ssize_t", "uint16_t", "uint32_t", "uint64_t", "uint8_t", "uintptr_t",
-        "unsigned", "void", "wchar_t",
-    ],
-    constants = ["NULL", "false", "nullptr", "true"],
 )
 
 # The sorts of file a C project is made of.

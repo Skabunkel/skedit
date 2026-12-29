@@ -1,17 +1,27 @@
 //! `ske`: skedit's project handling, without the editor.
 
+/// Prints, and quits quietly when the reader has gone (`ske tree | head`).
+macro_rules! say {
+    ($($t:tt)*) => {
+        if let Err(e) = writeln!(std::io::stdout(), $($t)*) {
+            std::process::exit(if e.kind() == ErrorKind::BrokenPipe { 0 } else { 1 });
+        }
+    };
+}
+
 mod args;
+mod syntax;
 
 use args::Args;
 use skedit_core::build::{self, Verb};
 use skedit_core::info;
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change};
-use skedit_core::template::{self, Kind, Template, Templates};
+use skedit_core::template::{self, Kind, Template, Templates, Updated};
 use skedit_core::workspace::{Label, Source, Target, Workspace};
 use skedit_core::{builtin, dirs, engine};
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -54,7 +64,13 @@ ske - manage buck2 and bazel projects
 
   ske template ls | show <name> | check <folder>
   ske template add <folder | git url | github:user/repo>[@ref]
-  ske template update [name]... | rm <name> | restore [name]
+  ske template update [name]... [--yes] | rm <name> | restore [name]
+
+  ske syntax show <file>                       Every token, and which rule made it
+  ske syntax test <file | folder>...           Check colours against comments like
+                                               `//  ^^^ keyword` below a line
+  ske syntax names <file>                      What a file defines
+  ske syntax graph <name>                      Who defines it, uses it, and what it uses
 
 A project is a folder with a build file. Name one by folder, name or label:
 libs/greet, greet and //libs/greet:greet are the same thing.
@@ -65,15 +81,6 @@ libs/greet, greet and //libs/greet:greet are the same thing.
 ";
 
 type Res<T = ()> = Result<T, String>;
-
-/// Prints, and quits quietly when the reader has gone (`ske tree | head`).
-macro_rules! say {
-    ($($t:tt)*) => {
-        if let Err(e) = writeln!(std::io::stdout(), $($t)*) {
-            std::process::exit(if e.kind() == ErrorKind::BrokenPipe { 0 } else { 1 });
-        }
-    };
-}
 
 fn main() -> ExitCode {
     match Args::parse(env::args().skip(1)).and_then(run) {
@@ -145,6 +152,7 @@ fn run(args: Args) -> Res<ExitCode> {
         ["test", which @ ..] => return c.build(Verb::Test, which),
         ["run", which @ ..] => return c.build(Verb::Run, which),
         ["template", rest @ ..] => c.template(rest)?,
+        ["syntax", rest @ ..] => c.syntax(rest)?,
         _ => return Err(format!("do not know how to \"{}\". See ske --help", words.join(" "))),
     }
     Ok(ExitCode::SUCCESS)
@@ -541,8 +549,11 @@ impl Ctx {
             ["check", dir] => {
                 let t = Template::load(&self.path(dir))?;
                 show(&t);
-                if !t.warnings.is_empty() {
-                    return Err(format!("{} problems", t.warnings.len()));
+                t.mistakes.iter().for_each(|m| say!("  mistake: {m}"));
+                match t.warnings.len() + t.mistakes.len() {
+                    0 => {}
+                    1 => return Err("1 problem".into()),
+                    n => return Err(format!("{n} problems")),
                 }
             }
             ["add", source] => {
@@ -560,7 +571,19 @@ impl Ctx {
                     say!("No templates came from git, nothing to update");
                 }
                 for t in which {
-                    say!("{}", template::update(t)?);
+                    let mut done = template::update(t, None)?;
+                    if let Updated::Asks { commands, version } = &done {
+                        say!("The new version of {} runs programs this one does not:", t.name);
+                        commands.iter().for_each(|c| say!("    {c}"));
+                        if !self.args.has("--yes") && !sure("Update it?")? {
+                            say!("{}: left as it was", t.name);
+                            continue;
+                        }
+                        done = template::update(t, Some(version))?;
+                    }
+                    if let Updated::Done(what) = done {
+                        say!("{what}");
+                    }
                 }
             }
             ["rm", name] => {
@@ -583,6 +606,18 @@ impl Ctx {
         }
         Ok(())
     }
+}
+
+/// Asks on the terminal. Without one, nobody can say yes.
+fn sure(question: &str) -> Res<bool> {
+    if !std::io::stdin().is_terminal() {
+        return Err("nothing was changed. With --yes it goes on without asking".into());
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 fn show(t: &Template) {

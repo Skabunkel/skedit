@@ -16,10 +16,11 @@ const VALUED: [(&str, &str); 6] = [
     ("-d", "--dep"),
     ("-F", "--features"),
 ];
-const SWITCHES: [(&str, &str); 9] = [
+const SWITCHES: [(&str, &str); 10] = [
     ("-n", "--dry-run"),
     ("-f", "--force"),
     ("-h", "--help"),
+    ("-y", "--yes"),
     ("-V", "--version"),
     ("", "--delete"),
     ("", "--check"),

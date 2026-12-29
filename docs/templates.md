@@ -26,7 +26,8 @@ A template is a folder, so sharing one means putting it in a git repository with
 
 In the editor it is Edit > Add template. Before you use someone else's template,
 look at the list of programs skedit shows you. Those get started when you open or
-format a file. Nothing in `template.star` itself is ever executed.
+format a file. Nothing in `template.star` itself is ever executed. When an update
+wants to run something the old version did not, skedit asks first.
 
 Run `ske template check <folder>` while you write one.
 
@@ -150,6 +151,7 @@ file, whatever that is called there.
 | `debuggers` | Commands that start a debugger that speaks the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) on stdin and stdout. The first one that is installed is used. `{{tty}}` is a terminal for the program. A debugger without it is asked to use `runInTerminal`. |
 | `stop_in` | Functions to always stop in, such as the one every panic goes through. |
 | `formatter` | A command that reads stdin and writes stdout. |
+| `syntax` | A [syntax file](syntax.md) in the template. It says how the language looks and how it gives things names. The rows below are for languages that need less. |
 | `line_comment`, `block_comment`, `nested_comments` | `"//"`, `["/*", "*/"]`, `True`. |
 | `strings`, `long_strings`, `char_quote` | Quotes, quotes that span lines, and whether `'x'` is a character. |
 | `keywords`, `types`, `constants` | Words to colour. |

@@ -21,6 +21,18 @@ and are read a page at a time, while a thread counts lines. The editor only lays
 out what is on screen, and only the visible part of very long lines. Above
 `plain_above_mb` there are no colours and no language server.
 
+**Colours** come from [syntax files](syntax.md). `core/src/syntax.rs` reads one,
+`pattern.rs` turns the patterns that can match at a place into one automaton, and
+`highlight.rs` goes through a line with it. What a line starts inside of is a single
+number, so after an edit we stop at the first line that starts as it did before. Each
+line has a limit on how much work it may cost.
+
+**Names** (`core/src/tree.rs`) are the words that are not the language's own. Tokens
+become a tree through their brackets or indentation, and `define` says which names are
+new and how far they can be seen. `core/src/names.rs` does that for all sources in the
+background and joins them with the build graph. The editor uses it when there is no
+language server, or when that has no answer (`skedit/src/symbols.rs`).
+
 **Language servers** (`core/src/lsp.rs`) get `compile_commands.json` or
 `rust-project.json`, written by `core/src/export.rs` from the build files.
 
@@ -52,4 +64,5 @@ The editor's state lives in `App` (`skedit/src/app.rs`). Panels draw it and retu
 ## Tests
 
     cargo test                       everything that needs only cargo
-    cargo test -- --include-ignored  also builds generated projects with buck2
+    cargo test -- --include-ignored  also builds generated projects with buck2,
+                                     and with --release measures speed

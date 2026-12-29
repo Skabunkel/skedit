@@ -5,35 +5,17 @@ template(
     description = "Starlark, Python, TOML, JSON, YAML, Markdown and shell",
 )
 
-PYTHON_KEYWORDS = [
-    "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
-    "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
-    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
-    "return", "try", "while", "with", "yield",
-]
-
 language(
     name = "Starlark",
     exts = ["bzl", "star", "bazel"],
+    syntax = "starlark.syntax.star",
     filenames = ["BUCK", "BUCK.v2", "TARGETS", "TARGETS.v2", "BUILD", "PACKAGE", "WORKSPACE"],
-    line_comment = "#",
-    strings = ["\"", "'"],
-    long_strings = ["\"\"\""],
-    keywords = ["load"] + PYTHON_KEYWORDS,
-    constants = ["False", "None", "True"],
 )
 
 language(
     name = "Python",
     exts = ["py", "pyi"],
-    line_comment = "#",
-    strings = ["\"", "'"],
-    long_strings = ["\"\"\"", "'''"],
-    capitalized_types = True,
-    keywords = PYTHON_KEYWORDS,
-    types = ["bool", "bytes", "dict", "float", "int", "list", "set", "str", "tuple"],
-    constants = ["False", "None", "True"],
-    line_starts = {"@": "preproc"},
+    syntax = "python.syntax.star",
 )
 
 language(
@@ -77,20 +59,12 @@ language(
 language(
     name = "Markdown",
     exts = ["md", "markdown"],
+    syntax = "markdown.syntax.star",
     indent = "  ",
-    strings = ["`"],
-    long_strings = ["```"],
-    line_starts = {"#": "heading", ">": "comment"},
 )
 
 language(
     name = "Shell",
     exts = ["sh", "bash", "zsh", "fish"],
-    line_comment = "#",
-    strings = ["'"],
-    long_strings = ["\""],
-    keywords = [
-        "case", "do", "done", "elif", "else", "esac", "export", "fi", "for",
-        "function", "if", "in", "local", "return", "set", "then", "while",
-    ],
+    syntax = "shell.syntax.star",
 )

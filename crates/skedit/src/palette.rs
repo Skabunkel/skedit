@@ -18,6 +18,19 @@ enum Mode {
     Commands,
     Files,
     Line,
+    Places,
+}
+
+/// Somewhere in a file.
+#[derive(Clone, Debug)]
+pub struct Spot {
+    pub label: String,
+    pub detail: String,
+    pub note: String,
+    /// `None`: the file that is open.
+    pub path: Option<PathBuf>,
+    pub at: Option<u64>,
+    pub line: u64,
 }
 
 pub struct Palette {
@@ -28,6 +41,8 @@ pub struct Palette {
     top: f32,
     root: PathBuf,
     files: Vec<String>,
+    places: Vec<Spot>,
+    title: String,
     incoming: Option<Receiver<Vec<String>>>,
     /// Matches for `query`, best first, with how many files there were then.
     hits: Vec<usize>,
@@ -88,6 +103,8 @@ impl Palette {
             top: 0.0,
             root: PathBuf::new(),
             files: vec![],
+            places: vec![],
+            title: String::new(),
             incoming: None,
             hits: vec![],
             hits_for: None,
@@ -101,6 +118,10 @@ impl Palette {
 
     pub fn line() -> Palette {
         Palette::new(Mode::Line)
+    }
+
+    pub fn places(title: String, places: Vec<Spot>) -> Palette {
+        Palette { title, places, ..Palette::new(Mode::Places) }
     }
 
     pub fn files(app: &App) -> Palette {
@@ -150,6 +171,11 @@ impl Palette {
                 .collect(),
             Mode::Files => {
                 self.files.iter().enumerate().filter_map(|(i, f)| Some((score(f)?, i))).collect()
+            }
+            Mode::Places => {
+                let label = |p: &Spot| fuzzy(&query, &p.label);
+                let all = self.places.iter().enumerate();
+                all.filter_map(|(i, p)| Some((label(p)?, i))).collect()
             }
             Mode::Line => vec![],
         };
@@ -214,6 +240,7 @@ impl Palette {
                     let hint = match self.mode {
                         Mode::Commands => "Type a command".to_string(),
                         Mode::Files => "Type part of a file name".to_string(),
+                        Mode::Places => self.title.clone(),
                         Mode::Line => {
                             let n = app.docs.get(app.active).map_or(1, |d| d.buffer.lines());
                             format!("Line number, 1 to {n}. Add :column if you like")
@@ -316,6 +343,9 @@ impl Palette {
                 }
                 Mode::Files => acts
                     .extend(self.hits.get(n).map(|i| Act::Open(self.root.join(&self.files[*i])))),
+                Mode::Places => {
+                    acts.extend(self.hits.get(n).map(|i| Act::Spot(self.places[*i].clone())))
+                }
                 Mode::Line => {
                     let mut parts =
                         self.query.split([':', ',']).map(|s| s.trim().parse::<u64>().ok());
@@ -374,10 +404,27 @@ impl Palette {
                     theme::TEXT3,
                 );
             }
-            Mode::Files => {
-                let f = &self.files[hit];
-                let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
-                tile(crate::projects::file_icon(name), theme::SLATE);
+            Mode::Files | Mode::Places => {
+                let (dir, name) = match self.mode {
+                    Mode::Places => {
+                        let p = &self.places[hit];
+                        (p.note.as_str(), p.label.as_str())
+                    }
+                    _ => self.files[hit].rsplit_once('/').unwrap_or(("", &self.files[hit])),
+                };
+                let mut right = rect.right() - 18.0;
+                if self.mode == Mode::Places {
+                    let kind = &self.places[hit].detail;
+                    tile(crate::icons::LINK, theme::SLATE);
+                    let at = pos2(right, mid);
+                    let font = theme::ui(11.5);
+                    let r =
+                        widgets::text_at(ui, at, Align2::RIGHT_CENTER, kind, font, theme::TEXT3);
+                    right = r.left() - 12.0;
+                } else {
+                    tile(crate::projects::file_icon(name), theme::SLATE);
+                }
+                let name = &shorten(name, 60);
                 let r = widgets::text_at(
                     ui,
                     pos2(x, mid),
@@ -391,7 +438,7 @@ impl Palette {
                     dir,
                     theme::mono(11.5),
                     theme::FAINT,
-                    rect.right() - r.right() - 30.0,
+                    right - r.right() - 12.0,
                 );
                 ui.painter().galley(
                     pos2(r.right() + 10.0, mid - dir.size().y / 2.0),
@@ -401,6 +448,13 @@ impl Palette {
             }
             Mode::Line => {}
         }
+    }
+}
+
+fn shorten(text: &str, most: usize) -> String {
+    match text.chars().count() > most {
+        true => text.chars().take(most).chain(['…']).collect(),
+        false => text.into(),
     }
 }
 

@@ -1,13 +1,15 @@
 //! An open file: its text, the cursor, and everything a keypress can do to it.
 
 use skedit_core::buffer::{Buffer, char_len};
-use skedit_core::highlight::{Highlighter, Spans, State};
+use skedit_core::highlight::{By, Class, Highlighter, Spans, State, Token};
 use skedit_core::lsp;
-use skedit_core::template::Language;
+use skedit_core::template::{Language, Templates};
+use skedit_core::tree::{self, Outline};
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Lines longer than this are drawn a screenful at a time, without colours.
@@ -55,6 +57,13 @@ pub struct Doc {
     pub language: Option<Language>,
     highlighter: Option<Highlighter>,
     states: Vec<State>,
+    /// How many of those are right. The others are from before an edit.
+    good: usize,
+    /// From here on they fit together. When one turns out right, all after it are.
+    sound: usize,
+    told: bool,
+    /// The names in here, and for which revision that was.
+    outline: Option<(u64, Arc<Outline>)>,
     /// Too large for colours and language servers.
     pub plain: bool,
     pub read_only: bool,
@@ -147,7 +156,11 @@ impl Doc {
             reveal: Reveal::No,
             language: None,
             highlighter: None,
-            states: vec![State::Code],
+            states: vec![State::default()],
+            good: 1,
+            sound: 0,
+            told: false,
+            outline: None,
             plain: false,
             read_only: false,
             stamp: None,
@@ -158,12 +171,14 @@ impl Doc {
         }
     }
 
-    pub fn set_language(&mut self, l: Option<&Language>, plain_above: u64) {
+    pub fn set_language(&mut self, l: Option<&Language>, plain_above: u64, all: &Arc<Templates>) {
         self.plain = self.buffer.loading().is_some() || self.buffer.len() > plain_above;
         self.language = l.cloned();
         let on = !self.plain && !self.read_only;
-        self.highlighter = l.filter(|_| on).map(|l| Highlighter::new(&l.syntax));
-        self.states = vec![State::Code];
+        self.highlighter = l.filter(|_| on).map(|l| Highlighter::new(&l.syntax).with(all));
+        self.told = false;
+        self.outline = None;
+        self.forget_colors();
     }
 
     /// Reads the file again, keeping the cursor about where it was.
@@ -175,7 +190,7 @@ impl Doc {
         self.stamp = at;
         self.conflict = false;
         self.sent = None;
-        self.states = vec![State::Code];
+        self.forget_colors();
         let line = line.min(self.buffer.lines() - 1);
         let start = self.buffer.line_start(line);
         self.cursor = self.buffer.snap((start + col).min(self.buffer.line_end(line)));
@@ -334,16 +349,115 @@ impl Doc {
     pub fn prepare_colors(&mut self, line: u64) {
         let Some(h) = &self.highlighter else { return };
         let mut spans = Spans::new();
-        while (self.states.len() as u64) <= line {
-            let n = self.states.len() as u64 - 1;
+        while (self.good as u64) <= line {
+            let n = self.good as u64 - 1;
             let mut state = self.states[n as usize];
             let r = self.buffer.line_start(n)..self.buffer.line_end(n);
             if r.end - r.start <= LONG_LINE {
                 spans.clear();
                 state = h.line(state, &decode(&self.buffer.read(r)).text, &mut spans);
             }
-            self.states.push(state);
+            match self.states.get_mut(self.good) {
+                // All that follows starts like it did before the edit.
+                Some(s) if *s == state && self.good >= self.sound => {
+                    self.good = self.states.len();
+                    continue;
+                }
+                Some(s) => *s = state,
+                None => self.states.push(state),
+            }
+            self.good += 1;
         }
+    }
+
+    fn forget_colors(&mut self) {
+        self.states = vec![State::default()];
+        (self.good, self.sound) = (1, 0);
+    }
+
+    /// The lines `from..=to` are now `from..=new_to`.
+    fn lines_changed(&mut self, from: usize, to: usize, new_to: usize) {
+        if self.good == self.states.len() {
+            self.sound = 0;
+        }
+        self.good = self.good.min(from + 1);
+        if self.states.len() <= to + 1 {
+            self.states.truncate(from + 1);
+            return;
+        }
+        self.states.splice(from + 1..to + 1, (from..new_to).map(|_| State::default()));
+        let moved = if self.sound > to { self.sound - to + new_to } else { 0 };
+        self.sound = moved.max(new_to + 1);
+    }
+
+    /// True once, when the rules turn out to be too much for this file.
+    pub fn just_gave_up(&mut self) -> bool {
+        let gave_up = self.highlighter.as_ref().is_some_and(|h| h.gave_up());
+        !std::mem::replace(&mut self.told, gave_up) && gave_up
+    }
+
+    fn token_at(&mut self, at: u64, before: bool) -> Option<(Token, String)> {
+        let (line, col) = self.line_col(at);
+        self.prepare_colors(line);
+        let text = self.line_text(line);
+        let (h, s) = (self.highlighter.as_ref()?, self.states.get(line as usize)?);
+        let mut all = Vec::new();
+        h.tokens(*s, &text, &mut all);
+        let col = col as usize;
+        let hit = |t: &&Token| match before {
+            true => t.range.start < col && col <= t.range.end,
+            false => t.range.contains(&col),
+        };
+        let t = all.iter().find(hit).or_else(|| all.last().filter(|_| !before))?.clone();
+        let what = text[t.range.clone()].to_string();
+        Some((t, what))
+    }
+
+    /// What is in front of a place.
+    pub fn class_before(&mut self, at: u64) -> Option<Class> {
+        self.token_at(at, true).map(|(t, _)| t.class)
+    }
+
+    /// Says which rule gave the text at a place its colour.
+    pub fn why(&mut self, at: u64) -> Option<String> {
+        let (t, what) = self.token_at(at, false)?;
+        let l = self.language.as_ref()?;
+        let file = l.syntax_file.as_deref().unwrap_or("template.star");
+        let rule = |n: u16| {
+            let r = &l.syntax.rules[n as usize];
+            match r.line {
+                0 => format!("`{}` in {file}", r.name),
+                line => format!("\"{}\" at {file}:{line}", r.name),
+            }
+        };
+        let by = match t.by {
+            _ if t.foreign => "a rule of another language".into(),
+            By::Rule(n) => rule(n),
+            By::Region(n) => format!("being inside {}", rule(n)),
+            By::Words => format!("a word list in {file}"),
+            By::Identifier => "no rule, it is just a name".into(),
+            By::Nothing => "no rule".into(),
+        };
+        let mut what = what.trim().to_string();
+        if what.chars().count() > 30 {
+            what = what.chars().take(30).chain(['…']).collect();
+        }
+        Some(format!("`{what}` is {}, by {by}", t.class.name()))
+    }
+
+    /// The names in here, when the syntax file says how to find them.
+    pub fn outline(&mut self) -> Option<Arc<Outline>> {
+        let h = self.highlighter.as_ref().filter(|h| !h.syntax().defines.is_empty())?;
+        let now = self.buffer.revision;
+        if self.outline.as_ref().is_none_or(|(r, _)| *r != now) {
+            // This has to be over before the next frame.
+            if self.buffer.len() > 3 << 20 {
+                return None;
+            }
+            let text = self.buffer.text(0..self.buffer.len());
+            self.outline = Some((now, Arc::new(tree::outline(h, &text))));
+        }
+        self.outline.as_ref().map(|(_, o)| o.clone())
     }
 
     pub fn colors(&self, line: u64, text: &str) -> Spans {
@@ -440,8 +554,11 @@ impl Doc {
         if !self.can_edit() {
             return;
         }
-        self.states.truncate(self.buffer.line_of(r.start) as usize + 1);
+        let (from, to) = (self.buffer.line_of(r.start), self.buffer.line_of(r.end));
+        let before = self.buffer.lines();
         self.buffer.replace(r, text.as_bytes(), (self.anchor, self.cursor), after);
+        let new_to = to + self.buffer.lines() - before;
+        self.lines_changed(from as usize, to as usize, new_to as usize);
         (self.anchor, self.cursor) = after;
         self.goal = None;
         self.reveal = Reveal::Near;
@@ -778,7 +895,7 @@ impl Doc {
     fn restored(&mut self, sel: Option<(u64, u64)>) {
         if let Some((a, c)) = sel {
             // The change can start anywhere, so forget all colours past the top.
-            self.states.truncate(1);
+            self.forget_colors();
             (self.anchor, self.cursor) = (a, c);
             self.reveal = Reveal::Near;
         }
@@ -841,7 +958,10 @@ mod tests {
         d.buffer = Buffer::from_bytes(text.replace(['|', '^'], "").into_bytes());
         let t = include_str!("../../../templates/proj_templates/rust/template.star");
         let t = skedit_core::template::Template::parse(t).unwrap();
-        d.set_language(Some(&t.languages[0]), 1 << 20);
+        let mut l = t.languages[0].clone();
+        let s = include_str!("../../../templates/proj_templates/rust/rust.syntax.star");
+        l.syntax = Arc::new(skedit_core::syntax::Syntax::parse(s).unwrap().0);
+        d.set_language(Some(&l), 1 << 20, &Arc::default());
         (d.anchor, d.cursor) = (anchor, cursor);
         d
     }
@@ -860,6 +980,41 @@ mod tests {
         let mut d = doc(text);
         f(&mut d);
         show(&d)
+    }
+
+    /// After every edit, the states have to be what a fresh look would say.
+    #[test]
+    fn colours_survive_edits() {
+        let mut d = doc("fn a() {}\n|\nlet x = 1;\n/* one\ntwo */\nfn b() {}\n\"s\"\n");
+        let bits = ["\"", "/*", "*/", "\n", "x", "\n\n", "r#\"", "\"#", "//", ""];
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 9) % n
+        };
+        for _ in 0..3000 {
+            let len = d.buffer.len();
+            let a = next(len + 1);
+            let b = (a + next(12)).min(len);
+            let text = bits[next(bits.len() as u64) as usize];
+            d.edit(a..b, text, (a, a));
+            // Only what is on the screen is looked at between two edits.
+            let last = d.buffer.lines() - 1;
+            d.prepare_colors(next(last + 1));
+            if next(3) == 0 {
+                d.prepare_colors(last);
+                let kept = d.states.clone();
+                d.forget_colors();
+                d.prepare_colors(last);
+                let fresh = |s: &[State]| s[..=last as usize].to_vec();
+                assert_eq!(fresh(&kept), fresh(&d.states));
+            }
+            if len > 400 {
+                d.edit(50..len, "", (0, 0));
+            }
+        }
     }
 
     #[test]

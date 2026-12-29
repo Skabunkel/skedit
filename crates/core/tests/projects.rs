@@ -1,5 +1,6 @@
 //! Whole operations on real folders, using the bundled templates.
 
+use skedit_core::names::Names;
 use skedit_core::ops::{self, Plan};
 use skedit_core::template::{Kind, Templates};
 use skedit_core::workspace::{Label, Workspace};
@@ -317,4 +318,35 @@ fn the_first_project_is_named_after_the_workspace() {
     assert_eq!(named("/x/hello"), "apps/hello");
     assert_eq!(named("/x/my game"), "apps/my-game");
     assert_eq!(named(""), "apps/hello");
+}
+
+#[test]
+fn names_follow_the_build_graph() {
+    let mut w = world(Some(("libs/near", "c:library")));
+    w.project("libs/far", "c:library");
+    w.project("app", "c:binary");
+    w.run(|ws| ops::add_dep(ws, &label("//app"), &label("//libs/near")));
+    // Both have one, but only one of them is something the app can use.
+    w.write("libs/far/src/far.c", "int greet(void) { return 1; }\n");
+    w.write("libs/near/src/near.c", "int near_help(void);\nint greet(void) { return 2; }\n");
+    w.write("app/src/main.c", "int main(void) {\n  int x = greet();\n  return x + greet();\n}\n");
+    let ws = w.ws.clone();
+    let all = Names::of(&ws, &Names::default());
+    let id = |name: &str, path: &str| {
+        let path = ws.root.join(path);
+        *all.called(name).iter().find(|i| all.def(**i).0.path == path).unwrap()
+    };
+    let (near, far) = (id("greet", "libs/near/src/near.c"), id("greet", "libs/far/src/far.c"));
+    let main = id("main", "app/src/main.c");
+    assert_eq!(all.uses(Some(&ws), main), [near]);
+    assert_eq!(all.users(Some(&ws), near).len(), 2);
+    assert!(all.users(Some(&ws), near).iter().all(|(_, u)| u.within.is_some()));
+    assert!(all.users(Some(&ws), far).is_empty());
+
+    // Only what changed is read again.
+    w.write("libs/far/src/far.c", "int other_name(void) { return 1; }\n");
+    let next = Names::of(&ws, &all);
+    let main_c = ws.root.join("app/src/main.c");
+    assert!(Arc::ptr_eq(next.file(&main_c).unwrap(), all.file(&main_c).unwrap()));
+    assert_eq!((next.called("greet").len(), next.called("other_name").len()), (1, 1));
 }

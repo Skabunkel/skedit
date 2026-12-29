@@ -61,6 +61,10 @@ it off. If it stays on, another crate needs it, and it says which.
 In the editor, right-click things. Build files are out of sight in the project view, but "Edit build file" is right there.
 `Ctrl+E` hides the sidebar, `Ctrl+Shift+P` finds every command.
 
+`F12` goes to a definition, and from there to its uses. `Ctrl+Shift+O` lists what a file defines, `Ctrl+Shift+G` what the
+whole workspace does. This works without a language server too, for any language with a [syntax file](docs/syntax.md).
+Those are small, and you can write and share them.
+
 `skedit file.rs:12` opens a file at a line and gives your terminal back. A window that has the folder open already
 takes it. For git: `git config --global core.editor "skedit --wait"`.
 

@@ -6,10 +6,12 @@
 
 use crate::engine::Engine;
 use crate::starlark::{BuildFile, Expr, Items, Key, Kind as K, NodeKind};
+use crate::syntax::{Switches, Syntax};
 use crate::{builtin, dirs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::{fmt, fs, io};
 
 pub const MANIFEST: &str = "template.star";
@@ -45,6 +47,8 @@ pub struct Template {
     pub packages: Option<Packages>,
     /// Things we did not understand. Usually typos.
     pub warnings: Vec<String>,
+    /// Mistakes in syntax files. The rest of the template works without.
+    pub mistakes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,29 +74,11 @@ pub struct Language {
     pub debuggers: Vec<Vec<String>>,
     /// Functions a debugger always stops in: where a program goes to die.
     pub stop_in: Vec<String>,
-    pub syntax: Syntax,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Syntax {
-    pub line_comment: String,
-    pub block_comment: Option<(String, String)>,
-    pub nested_comments: bool,
-    /// Delimiters of one-line strings.
-    pub strings: Vec<String>,
-    /// Open and close of strings that may span lines. When both are the same,
-    /// `\` escapes.
-    pub long_strings: Vec<(String, String)>,
-    /// `'x'`, where a lone `'` can mean something else.
-    pub char_quote: bool,
-    pub keywords: Vec<String>,
-    pub types: Vec<String>,
-    pub constants: Vec<String>,
-    pub capitalized_types: bool,
-    /// `name!` is a macro call.
-    pub bang_macros: bool,
-    /// Lines starting like this are drawn in one style: `#include`, `# Heading`.
-    pub line_starts: Vec<(String, String)>,
+    /// The file that says what it looks like, in the template's folder.
+    pub syntax_file: Option<String>,
+    pub syntax: Arc<Syntax>,
+    /// The syntax file has a mistake in it.
+    pub broken: bool,
 }
 
 /// A sort of file that can be added to a project.
@@ -187,7 +173,7 @@ pub struct Project {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Str(String),
     Num(f64),
     Bool(bool),
@@ -211,25 +197,25 @@ impl Value {
 }
 
 /// One `call(key = value, ...)`. Remembers which keys were asked for.
-struct Args {
-    line: usize,
-    call: String,
-    values: Vec<(String, Value)>,
+pub(crate) struct Args {
+    pub line: usize,
+    pub call: String,
+    pub values: Vec<(String, Value)>,
 }
 
 type Res<T> = Result<T, String>;
 
 impl Args {
-    fn take(&mut self, key: &str) -> Option<Value> {
+    pub fn take(&mut self, key: &str) -> Option<Value> {
         let i = self.values.iter().position(|(k, _)| k == key)?;
         Some(self.values.swap_remove(i).1)
     }
 
-    fn wrong<T>(&self, key: &str, want: &str) -> Res<T> {
+    pub fn wrong<T>(&self, key: &str, want: &str) -> Res<T> {
         Err(format!("line {}: `{key}` in {}() must be {want}", self.line, self.call))
     }
 
-    fn str(&mut self, key: &str) -> Res<Option<String>> {
+    pub fn str(&mut self, key: &str) -> Res<Option<String>> {
         match self.take(key) {
             Some(Value::Str(s)) => Ok(Some(s)),
             None | Some(Value::None) => Ok(None),
@@ -237,18 +223,18 @@ impl Args {
         }
     }
 
-    fn need(&mut self, key: &str) -> Res<String> {
+    pub fn need(&mut self, key: &str) -> Res<String> {
         match self.str(key)? {
             Some(s) if !s.is_empty() => Ok(s),
             _ => Err(format!("line {}: {}() needs `{key}`", self.line, self.call)),
         }
     }
 
-    fn text(&mut self, key: &str) -> Res<String> {
+    pub fn text(&mut self, key: &str) -> Res<String> {
         Ok(self.str(key)?.unwrap_or_default())
     }
 
-    fn bool(&mut self, key: &str) -> Res<bool> {
+    pub fn bool(&mut self, key: &str) -> Res<bool> {
         match self.take(key) {
             Some(Value::Bool(b)) => Ok(b),
             None => Ok(false),
@@ -256,7 +242,7 @@ impl Args {
         }
     }
 
-    fn num(&mut self, key: &str) -> Res<Option<f64>> {
+    pub fn num(&mut self, key: &str) -> Res<Option<f64>> {
         match self.take(key) {
             Some(Value::Num(n)) => Ok(Some(n)),
             None => Ok(None),
@@ -264,7 +250,7 @@ impl Args {
         }
     }
 
-    fn strs(&mut self, key: &str) -> Res<Vec<String>> {
+    pub fn strs(&mut self, key: &str) -> Res<Vec<String>> {
         let Some(v) = self.take(key) else { return Ok(vec![]) };
         strings(&v).map_or_else(|| self.wrong(key, "a list of strings"), Ok)
     }
@@ -279,7 +265,7 @@ impl Args {
         all.map_or_else(|| self.wrong(key, "a list of commands, each a list of strings"), Ok)
     }
 
-    fn pairs(&mut self, key: &str) -> Res<Vec<(String, String)>> {
+    pub fn pairs(&mut self, key: &str) -> Res<Vec<(String, String)>> {
         match self.take(key) {
             Some(Value::Dict(d)) => {
                 let all: Option<Vec<_>> = d
@@ -314,13 +300,13 @@ impl Args {
     }
 }
 
-fn strings(v: &Value) -> Option<Vec<String>> {
+pub(crate) fn strings(v: &Value) -> Option<Vec<String>> {
     let Value::List(l) = v else { return None };
     l.iter().map(|v| if let Value::Str(s) = v { Some(s.clone()) } else { None }).collect()
 }
 
 /// Reads every top-level call in a data-only Starlark file.
-fn read_calls(text: &str) -> Res<Vec<Args>> {
+pub(crate) fn read_calls(text: &str) -> Res<Vec<Args>> {
     let file = BuildFile::parse(text).map_err(|e| e.to_string())?;
     let mut vars: HashMap<String, Value> = HashMap::new();
     let mut calls = Vec::new();
@@ -402,6 +388,22 @@ impl Template {
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut t = Template::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         t.dir = dir.to_path_buf();
+        for l in &mut t.languages {
+            let Some(name) = &l.syntax_file else { continue };
+            match read_syntax(dir, name) {
+                Ok((mut s, warnings)) => {
+                    if s.line_comment.is_empty() {
+                        s.line_comment.clone_from(&l.syntax.line_comment);
+                    }
+                    l.syntax = Arc::new(s);
+                    t.warnings.extend(warnings.iter().map(|w| format!("{name}: {w}")));
+                }
+                Err(e) => {
+                    l.broken = true;
+                    t.mistakes.push(e);
+                }
+            }
+        }
         for p in &t.projects {
             if !dir.join(&p.files).is_dir() {
                 t.warnings.push(format!("project \"{}\": no folder `{}`", p.name, p.files));
@@ -523,12 +525,42 @@ impl Template {
 
     /// Every command this template would have skedit run.
     pub fn commands(&self) -> Vec<String> {
-        let cmds = self.languages.iter().flat_map(|l| [&l.lsp, &l.formatter]);
-        let more = self.packages.iter();
-        let more =
-            more.flat_map(|p| [&p.search, &p.add, &p.remove, &p.update, &p.metadata, &p.sync]);
+        let of = |l: &'_ Language| {
+            let two = [l.lsp.clone(), l.formatter.clone()];
+            two.into_iter().chain(l.debuggers.clone()).collect::<Vec<_>>()
+        };
+        let cmds = self.languages.iter().flat_map(of);
+        let more = self.packages.iter().flat_map(|p| {
+            [&p.search, &p.info, &p.add, &p.remove, &p.update, &p.metadata, &p.sync].map(Vec::clone)
+        });
         cmds.chain(more).filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
     }
+
+    /// What `newer` could do to a computer that this one cannot.
+    pub fn gains(&self, newer: &Template) -> Vec<String> {
+        // Servers can be told to run programs as well.
+        let all = |t: &Template| {
+            let options = t.languages.iter().filter_map(|l| {
+                Some(format!("{} with {}", l.lsp.first()?, l.lsp_options.as_ref()?))
+            });
+            t.commands().into_iter().chain(options).collect::<Vec<_>>()
+        };
+        let had = all(self);
+        let mut new = all(newer);
+        new.retain(|c| !had.contains(c));
+        new.dedup();
+        new
+    }
+}
+
+fn read_syntax(dir: &Path, name: &str) -> Res<(Syntax, Vec<String>)> {
+    let path = dir.join(name);
+    // A template has no business anywhere else.
+    if Path::new(name).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("{}: `{name}` is not in the template's folder", dir.display()));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Syntax::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn language(a: &mut Args) -> Res<Language> {
@@ -563,24 +595,29 @@ fn language(a: &mut Args) -> Res<Language> {
         formatter: a.strs("formatter")?,
         debuggers: a.commands("debuggers")?,
         stop_in: a.strs("stop_in")?,
-        syntax: Syntax {
-            line_comment: a.text("line_comment")?,
-            block_comment: match &block[..] {
-                [] => None,
-                [o, c] => Some((o.clone(), c.clone())),
-                _ => return a.wrong("block_comment", "[open, close]"),
-            },
-            nested_comments: a.bool("nested_comments")?,
-            strings: a.strs("strings")?,
-            long_strings: long,
-            char_quote: a.bool("char_quote")?,
-            keywords: a.strs("keywords")?,
-            types: a.strs("types")?,
-            constants: a.strs("constants")?,
-            capitalized_types: a.bool("capitalized_types")?,
-            bang_macros: a.bool("bang_macros")?,
-            line_starts: a.pairs("line_starts")?,
-        },
+        syntax_file: a.str("syntax")?,
+        syntax: Arc::new(
+            Switches {
+                line_comment: a.text("line_comment")?,
+                block_comment: match &block[..] {
+                    [] => None,
+                    [o, c] => Some((o.clone(), c.clone())),
+                    _ => return a.wrong("block_comment", "[open, close]"),
+                },
+                nested_comments: a.bool("nested_comments")?,
+                strings: a.strs("strings")?,
+                long_strings: long,
+                char_quote: a.bool("char_quote")?,
+                keywords: a.strs("keywords")?,
+                types: a.strs("types")?,
+                constants: a.strs("constants")?,
+                capitalized_types: a.bool("capitalized_types")?,
+                bang_macros: a.bool("bang_macros")?,
+                line_starts: a.pairs("line_starts")?,
+            }
+            .syntax(),
+        ),
+        broken: false,
     })
 }
 
@@ -680,7 +717,10 @@ impl Templates {
         dirs.sort();
         for d in dirs {
             match Template::load(&d) {
-                Ok(t) => self.all.push(t),
+                Ok(t) => {
+                    self.errors.extend(t.mistakes.iter().cloned());
+                    self.all.push(t);
+                }
                 Err(e) => self.errors.push(e),
             }
         }
@@ -722,6 +762,22 @@ impl Templates {
             .iter()
             .flat_map(|t| t.rules.iter().map(move |r| (t, r)))
             .filter(move |(_, r)| r.call == call && r.engine.is_none_or(|e| e == engine))
+    }
+
+    /// Finds a language by what people call it: `Rust`, `rust` or `rs`.
+    pub fn language_called(&self, name: &str) -> Option<&Language> {
+        let langs = || self.all.iter().flat_map(|t| &t.languages);
+        let ext = |l: &&Language| l.exts.iter().any(|e| e.eq_ignore_ascii_case(name));
+        langs().find(|l| l.name.eq_ignore_ascii_case(name)).or_else(|| langs().find(ext))
+    }
+
+    /// Takes over how a language looked before someone made a mistake in its file.
+    pub fn mend(&mut self, before: &Templates) {
+        for l in self.all.iter_mut().flat_map(|t| &mut t.languages).filter(|l| l.broken) {
+            if let Some(old) = before.language_called(&l.name) {
+                l.syntax = old.syntax.clone();
+            }
+        }
     }
 
     pub fn language(&self, path: &Path) -> Option<&Language> {
@@ -821,26 +877,59 @@ fn run(mut cmd: Command) -> Res<()> {
     Err(format!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-pub fn update(t: &Template) -> Res<String> {
+/// How getting the latest version of a template went.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Updated {
+    Done(String),
+    /// The new version runs these programs, and the one that is here does not.
+    /// Nothing has changed yet. `update` it with this version to go on.
+    Asks {
+        commands: Vec<String>,
+        version: String,
+    },
+}
+
+/// Gets the latest version of a template that came from git. If that can run more
+/// than before, it stays as it is until someone agreed to that very version.
+pub fn update(t: &Template, agreed: Option<&str>) -> Res<Updated> {
     if !t.dir.join(".git").exists() {
         return Err(format!("\"{}\" did not come from git, nothing to update", t.name));
     }
-    let head = || {
+    let git = |args: &[&str]| {
         let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&t.dir).args(["rev-parse", "--short", "HEAD"]);
-        let out = cmd.output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        cmd.arg("-C").arg(&t.dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
+        cmd
     };
-    let before = head();
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&t.dir).args(["pull", "--quiet", "--ff-only"]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    run(cmd)?;
-    let after = head();
-    Ok(match (before, after) {
-        (Some(a), Some(b)) if a != b => format!("{}: {a} -> {b}", t.name),
-        _ => format!("{}: already up to date", t.name),
-    })
+    let ask = |args: &[&str]| -> Res<String> {
+        let out = git(args).output().map_err(|e| format!("git: {e}"))?;
+        match out.status.success() {
+            true => Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string()),
+            false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        }
+    };
+    if ask(&["symbolic-ref", "--quiet", "HEAD"]).is_err() {
+        return Ok(Updated::Done(format!("{}: stays at the version you chose", t.name)));
+    }
+    let before = ask(&["rev-parse", "HEAD"])?;
+    let version = match agreed {
+        Some(v) => v.to_string(),
+        None => {
+            run(git(&["fetch", "--quiet"]))?;
+            ask(&["rev-parse", "@{upstream}"])?
+        }
+    };
+    if before == version {
+        return Ok(Updated::Done(format!("{}: already up to date", t.name)));
+    }
+    let text = ask(&["show", &format!("{version}:{MANIFEST}")])?;
+    let newer = Template::parse(&text).map_err(|e| format!("the new {}: {e}", t.name))?;
+    let commands = t.gains(&newer);
+    if !commands.is_empty() && agreed.is_none() {
+        return Ok(Updated::Asks { commands, version });
+    }
+    run(git(&["merge", "--quiet", "--ff-only", &version]))?;
+    let short = |v: &str| v.get(..7).unwrap_or(v).to_string();
+    Ok(Updated::Done(format!("{}: {} -> {}", t.name, short(&before), short(&version))))
 }
 
 pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {

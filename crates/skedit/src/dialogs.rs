@@ -16,7 +16,7 @@ use skedit_core::info::{self, Feature, Info, Link};
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change, Found, Known};
 use skedit_core::recent::{self, Recent};
-use skedit_core::template::{self, Kind, Packages, Template};
+use skedit_core::template::{self, Kind, Packages, Template, Updated};
 use skedit_core::workspace::{Label, Workspace, has_ext, join};
 use skedit_core::{dirs, engine::Engine};
 use std::collections::HashMap;
@@ -352,6 +352,9 @@ pub struct Browser {
 pub struct AddTemplate {
     source: String,
     working: Option<Receiver<Result<template::Added, String>>>,
+    updating: Option<(Template, Receiver<Result<Updated, String>>)>,
+    /// An update that runs these programs, for this version.
+    asks: Option<(Template, Vec<String>, String)>,
     added: Option<template::Added>,
     error: String,
     note: String,
@@ -599,6 +602,8 @@ impl Dialog {
         Dialog::AddTemplate(Box::new(AddTemplate {
             source: String::new(),
             working: None,
+            updating: None,
+            asks: None,
             added: None,
             error: String::new(),
             note: String::new(),
@@ -1837,6 +1842,22 @@ impl NewWorkspace {
 }
 
 impl AddTemplate {
+    /// Fetching can take a while, so that is for another thread.
+    fn update(&mut self, ctx: &Context, t: &Template, agreed: Option<String>) {
+        if self.updating.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (ctx, old) = (ctx.clone(), t.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(template::update(&old, agreed.as_deref()));
+            ctx.request_repaint();
+        });
+        self.updating = Some((t.clone(), rx));
+        self.note = format!("Updating {}", t.name);
+        self.error.clear();
+    }
+
     fn commands(ui: &mut Ui, t: &Template) {
         let all = t.commands();
         if all.is_empty() {
@@ -1879,6 +1900,50 @@ impl AddTemplate {
                 self.added = None;
                 self.source.clear();
                 app.reload_templates();
+            }
+            return true;
+        }
+        let done = self.updating.as_ref().and_then(|(t, w)| Some((t.clone(), w.try_recv().ok()?)));
+        if let Some((t, r)) = done {
+            self.updating = None;
+            self.note.clear();
+            match r {
+                Ok(Updated::Done(n)) => self.note = n,
+                Ok(Updated::Asks { commands, version }) => {
+                    self.asks = Some((t, commands, version));
+                }
+                Err(e) => self.error = e,
+            }
+            app.reload_templates();
+        }
+        if let Some((t, commands, version)) = &self.asks {
+            ui.label(
+                RichText::new(format!("The new {} wants to run more", t.name))
+                    .font(theme::bold(14.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(6.0);
+            ui.label("It has these programs, and the one you have does not:");
+            for c in commands {
+                let text = RichText::new(format!("    {c}"));
+                ui.add(Text::new(text.font(theme::mono(12.0)).color(theme::AMBER)).wrap());
+            }
+            ui.add_space(12.0);
+            let mut answer = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, None, "Update", true).clicked() {
+                    answer = Some(true);
+                }
+                if ui.add(Button::new("Keep mine").min_size(vec2(76.0, 30.0))).clicked() {
+                    answer = Some(false);
+                }
+            });
+            if let Some(yes) = answer {
+                let (t, version) = (t.clone(), version.clone());
+                self.asks = None;
+                if yes {
+                    self.update(ui.ctx(), &t, Some(version));
+                }
             }
             return true;
         }
@@ -1955,13 +2020,15 @@ impl AddTemplate {
                                     }
                                 }
                                 if t.dir.join(".git").exists() && ui.button("Update").clicked() {
-                                    match template::update(t) {
-                                        Ok(n) => self.note = n,
-                                        Err(e) => self.error = e,
-                                    }
-                                    app.reload_templates();
+                                    self.update(ui.ctx(), t, None);
                                 }
                                 if ui.button("Edit").clicked() {
+                                    // People who fix colours want this one too.
+                                    if let [l] = &t.languages[..]
+                                        && let Some(s) = &l.syntax_file
+                                    {
+                                        acts.push(Act::Open(t.dir.join(s)));
+                                    }
                                     acts.push(Act::Open(t.dir.join(template::MANIFEST)));
                                     close = true;
                                 }

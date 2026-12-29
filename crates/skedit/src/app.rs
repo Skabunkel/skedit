@@ -7,8 +7,9 @@ use crate::doc::{self, Doc};
 use crate::graph::GraphView;
 use crate::lang::Servers;
 use crate::launch::{self, Mailbox, Want};
-use crate::palette::Palette;
+use crate::palette::{Palette, Spot};
 use crate::panel::{Panel, Slot};
+use crate::symbols::Symbols;
 use crate::theme;
 use crate::tree::Tree;
 use eframe::egui::{Context, Pos2, UserAttentionType, ViewportCommand};
@@ -76,6 +77,8 @@ pub enum Act {
     ShowInProjects(PathBuf),
     /// Go to a line of an open file.
     Line(Option<PathBuf>, u64, u64),
+    /// Somewhere picked from a list.
+    Spot(Spot),
     ReplaceOne,
     ReplaceAll,
     Search(bool),
@@ -189,6 +192,9 @@ pub struct App {
     pub hover: Hover,
     /// A go to definition we are waiting for.
     pub jumping: Option<i64>,
+    /// Where that was asked, for when the server does not know.
+    jumping_from: u64,
+    pub symbols: Symbols,
     pub message: Option<Message>,
     pub focus_editor: bool,
     scan: Option<Receiver<Workspace>>,
@@ -254,6 +260,8 @@ impl App {
             completing: None,
             hover: Hover::default(),
             jumping: None,
+            jumping_from: 0,
+            symbols: Symbols::default(),
             message: None,
             focus_editor: false,
             scan: None,
@@ -304,7 +312,7 @@ impl App {
             } else if !w.path.exists() {
                 let mut d = Doc::unsaved(&w.path);
                 let lang = self.language_of(Some(&w.path));
-                d.set_language(lang.as_ref(), self.plain_above());
+                d.set_language(lang.as_ref(), self.plain_above(), &self.templates);
                 self.docs.push(d);
                 self.active = self.docs.len() - 1;
                 self.focus_editor = true;
@@ -431,19 +439,30 @@ impl App {
         self.servers.project_changed(&ws);
         self.ws = Some(ws);
         self.graph.stale = true;
-        // A file can change language when it changes hands.
-        for i in 0..self.docs.len() {
-            let new = self.language_of(self.docs[i].path.as_deref());
-            if new.as_ref().map(|l| &l.name) != self.docs[i].language.as_ref().map(|l| &l.name) {
-                let limit = self.plain_above();
-                self.docs[i].set_language(new.as_ref(), limit);
-            }
-        }
+        self.refresh_languages();
+        self.index();
         if first {
             self.selected =
                 self.ws.as_ref().and_then(|w| w.shown().next()).map(|(_, t)| t.label.clone());
             self.follow_active();
             self.load_breakpoints();
+        }
+    }
+
+    /// A file can change language when it changes hands, and a language can change
+    /// when someone works on its syntax file.
+    fn refresh_languages(&mut self) {
+        for i in 0..self.docs.len() {
+            let new = self.language_of(self.docs[i].path.as_deref());
+            let same = match (&new, &self.docs[i].language) {
+                (Some(a), Some(b)) => a.name == b.name && Arc::ptr_eq(&a.syntax, &b.syntax),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                let limit = self.plain_above();
+                self.docs[i].set_language(new.as_ref(), limit, &self.templates);
+            }
         }
     }
 
@@ -489,7 +508,7 @@ impl App {
             match Doc::open(&path) {
                 Ok(mut d) => {
                     let lang = self.language_of(Some(&path));
-                    d.set_language(lang.as_ref(), self.plain_above());
+                    d.set_language(lang.as_ref(), self.plain_above(), &self.templates);
                     self.docs.push(d);
                     self.active = self.docs.len() - 1;
                 }
@@ -551,7 +570,7 @@ impl App {
         d.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         d.stamp = doc::stamp(&path);
         d.path = Some(path.clone());
-        d.set_language(lang.as_ref(), limit);
+        d.set_language(lang.as_ref(), limit, &self.templates);
         self.forget_listings();
         self.after_save(&path);
         Ok(())
@@ -615,15 +634,21 @@ impl App {
         }
         if ws.is_build_file(path) {
             self.rescan();
+        } else {
+            self.index();
         }
     }
 
     pub fn reload_templates(&mut self) {
-        let t = Templates::load();
+        let mut t = Templates::load();
+        t.mend(&self.templates);
         if !t.errors.is_empty() {
             self.fail(t.errors.join("\n"));
         }
         self.templates = Arc::new(t);
+        if self.ws.is_none() {
+            self.refresh_languages();
+        }
         self.rescan();
     }
 
@@ -945,6 +970,13 @@ impl App {
         if self.servers.learned() {
             self.rescan();
         }
+        self.indexed();
+        if let Some(d) = self.docs.get_mut(self.active)
+            && d.just_gave_up()
+        {
+            let l = d.language.as_ref().map_or("", |l| &l.name).to_string();
+            self.fail(format!("The rules for {l} take too long on this file. It has no colours."));
+        }
         if let Some(ws) = self.scan.as_ref().and_then(|s| s.try_recv().ok()) {
             self.scan = None;
             self.set_workspace(ws);
@@ -1029,7 +1061,7 @@ impl App {
             Event::Nothing { id } => {
                 if self.jumping == Some(id) {
                     self.jumping = None;
-                    self.say("No definition found");
+                    self.definition_by_name(self.jumping_from);
                 }
                 if self.completing.as_ref().is_some_and(|c| c.id == Some(id)) {
                     self.completing = None;
@@ -1046,7 +1078,7 @@ impl App {
         }
         let id = self.servers.ask(d, d.cursor, |c, p, at| c.complete(p, at));
         if id.is_none() {
-            return;
+            return self.complete_by_name();
         }
         // Keep showing what we have until something better arrives.
         match &mut self.completing {
@@ -1121,8 +1153,9 @@ impl App {
             }
         }
         self.jumping = self.servers.ask(d, at, |c, p, pos| c.definition(p, pos));
+        self.jumping_from = at;
         if self.jumping.is_none() {
-            self.say("No language server is running for this file");
+            self.definition_by_name(at);
         }
     }
 
@@ -1324,6 +1357,7 @@ impl App {
                 self.sidebar = true;
                 self.reveal_source(&p);
             }
+            Act::Spot(p) => self.go_to_place(&p),
             Act::Line(path, line, col) => {
                 if let Some(d) = self.docs.iter_mut().find(|d| d.path == path) {
                     d.go_to_line(line, col);
@@ -1419,6 +1453,18 @@ impl App {
             Cmd::GoToDefinition => {
                 if let Some(at) = self.doc().map(|d| d.cursor) {
                     self.definition_at(at);
+                }
+            }
+            Cmd::FindUses => {
+                if let Some(at) = self.doc().map(|d| d.cursor) {
+                    self.uses_of(at);
+                }
+            }
+            Cmd::GoToSymbol => self.symbols_here(),
+            Cmd::GoToAnySymbol => self.symbols_anywhere(),
+            Cmd::WhyColour => {
+                if let Some(why) = self.doc().and_then(|d| d.why(d.cursor)) {
+                    self.say(why);
                 }
             }
             Cmd::NextTab | Cmd::PrevTab if !self.docs.is_empty() => {

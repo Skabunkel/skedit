@@ -15,7 +15,12 @@ macro_rules! bundle {
 }
 
 const FILES: &[(&str, &str)] = bundle![
+    "lang_templates/common/markdown.syntax.star",
+    "lang_templates/common/python.syntax.star",
+    "lang_templates/common/shell.syntax.star",
+    "lang_templates/common/starlark.syntax.star",
     "lang_templates/common/template.star",
+    "proj_templates/c/c.syntax.star",
     "proj_templates/c/files/header.h",
     "proj_templates/c/projects/binary/BUCK",
     "proj_templates/c/projects/binary/src/main.c",
@@ -25,6 +30,7 @@ const FILES: &[(&str, &str)] = bundle![
     "proj_templates/c/projects/test/BUCK",
     "proj_templates/c/projects/test/tests/{{ident}}.c",
     "proj_templates/c/template.star",
+    "proj_templates/cpp/cpp.syntax.star",
     "proj_templates/cpp/files/header.hpp",
     "proj_templates/cpp/projects/binary/BUCK",
     "proj_templates/cpp/projects/binary/src/main.cpp",
@@ -44,6 +50,7 @@ const FILES: &[(&str, &str)] = bundle![
     "proj_templates/rust/projects/library/src/lib.rs",
     "proj_templates/rust/projects/test/BUCK",
     "proj_templates/rust/projects/test/tests/{{ident}}.rs",
+    "proj_templates/rust/rust.syntax.star",
     "proj_templates/rust/template.star",
 ];
 

@@ -11,6 +11,7 @@ use eframe::egui::{
     Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 use skedit_core::dap::Breakpoint;
+use skedit_core::highlight::Class;
 use skedit_core::lsp::{Diagnostic, Severity};
 use std::sync::Arc;
 
@@ -111,7 +112,7 @@ impl Layout<'_> {
             job.append(&d.text, 0.0, format(theme::TEXT, false));
         }
         for (r, class) in spans {
-            let italics = class == skedit_core::highlight::Class::Comment;
+            let italics = matches!(class, Class::Comment | Class::Emphasis);
             job.append(&d.text[r], 0.0, format(theme::class(class), italics));
         }
         let galley = self.ui.painter().layout_job(job);
