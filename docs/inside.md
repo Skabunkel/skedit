@@ -36,6 +36,21 @@ language server, or when that has no answer (`skedit/src/symbols.rs`).
 **Language servers** (`core/src/lsp.rs`) get `compile_commands.json` or
 `rust-project.json`, written by `core/src/export.rs` from the build files.
 
+**Cargo** (`core/src/cargo.rs`) workspaces look the same as the others from the outside:
+every program, library, test and example becomes a target. We read `Cargo.toml` ourselves
+(`core/src/manifest.rs`), which takes milliseconds where `cargo metadata` takes a while
+and wants the network. Crates from crates.io are one project that only exists in memory.
+
+**Findings** (`core/src/findings.rs`) are what is wrong with the code, whoever says so.
+`core/src/check.rs` runs the checkers templates name. In the editor
+(`skedit/src/checks.rs`) language servers add to the same list. Every buffer remembers
+what changed in it, so a finding about the saved file moves along with what is typed
+since, and goes away when someone types in the middle of it.
+
+**Sharing** (`core/src/share.rs`) is git and a search on GitHub, done by the programs
+`git` and `curl`. Something from elsewhere is fetched into a folder of its own, shown,
+and only moved to where it is used after a yes.
+
 **Packages** (`core/src/packages.rs`) come from programs a template names. For Rust,
 `cargo add` changes `third-party/rust/Cargo.toml`, `reindeer` turns that into a
 `BUCK` file, and buck2 downloads and builds what is in there. skedit fills the gap

@@ -5,12 +5,12 @@
 //! enough to know what it does.
 
 use crate::engine::Engine;
+use crate::share::{self, Profile};
 use crate::starlark::{BuildFile, Expr, Items, Key, Kind as K, NodeKind};
 use crate::syntax::{Switches, Syntax};
 use crate::{builtin, dirs};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::{fmt, fs, io};
 
@@ -39,12 +39,15 @@ impl Kind {
 pub struct Template {
     pub name: String,
     pub description: String,
+    pub origin: Origin,
     pub dir: PathBuf,
     pub languages: Vec<Language>,
     pub categories: Vec<Category>,
     pub rules: Vec<Rule>,
     pub projects: Vec<Project>,
-    pub packages: Option<Packages>,
+    /// At most one for each engine.
+    pub packages: Vec<Packages>,
+    pub checkers: Vec<Checker>,
     /// Things we did not understand. Usually typos.
     pub warnings: Vec<String>,
     /// Mistakes in syntax files. The rest of the template works without.
@@ -127,6 +130,119 @@ pub struct Packages {
     pub install: Vec<(String, String)>,
 }
 
+/// A program that finds mistakes: clippy, shellcheck.
+#[derive(Clone, Debug)]
+pub struct Checker {
+    pub name: String,
+    /// The language of the files it is for.
+    pub language: String,
+    /// Only for some of that language's files.
+    pub exts: Vec<String>,
+    pub engine: Option<Engine>,
+    /// An output to build that has the findings in it: `{{target}}[clippy.json]`.
+    pub build: String,
+    /// Or a command that prints them.
+    pub command: Vec<String>,
+    pub format: Format,
+    /// The page about a rule. `{{code}}` is its name.
+    pub link: String,
+    pub ignore: Option<Ignore>,
+    /// How to get it, for people to read.
+    pub install: String,
+}
+
+/// How the output of a checker is written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Format {
+    /// JSON lines from rustc, clippy or cargo.
+    Rustc,
+    Sarif,
+    /// Lines like this pattern: `<file>:<line>:<column>: <severity>: <message>`.
+    Lines(String),
+}
+
+/// How to tell a checker to leave something be.
+#[derive(Clone, Debug)]
+pub struct Ignore {
+    pub text: String,
+    pub place: Place,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// On the line above the function it is in.
+    Definition,
+    /// On the line above.
+    Above,
+    /// At the end of the line.
+    End,
+}
+
+/// How much a checker looks at in one go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scope {
+    File,
+    Target,
+    Project,
+    Workspace,
+}
+
+impl Checker {
+    /// What the command speaks of is what it is about.
+    pub fn scope(&self) -> Scope {
+        let has = |v: &str| self.build.contains(v) || self.command.iter().any(|a| a.contains(v));
+        match () {
+            _ if has("{{file}}") => Scope::File,
+            _ if has("{{target}}") => Scope::Target,
+            _ if has("{{project}}") => Scope::Project,
+            _ => Scope::Workspace,
+        }
+    }
+}
+
+fn checker(a: &mut Args) -> Res<Checker> {
+    let line = a.line;
+    let wrong = |what: &str| Err(format!("line {line}: checker(): {what}"));
+    let c = Checker {
+        name: a.need("name")?,
+        language: a.need("language")?,
+        exts: a.strs("exts")?,
+        engine: a.engine()?,
+        build: a.text("build")?,
+        command: a.strs("command")?,
+        format: match (a.need("format")?.as_str(), a.str("match")?) {
+            ("rustc", None) => Format::Rustc,
+            ("sarif", None) => Format::Sarif,
+            ("lines", Some(m)) => Format::Lines(m),
+            ("lines", None) => return wrong("lines need `match`"),
+            _ => return wrong("`format` is \"rustc\", \"sarif\", or \"lines\" with `match`"),
+        },
+        link: a.text("link")?,
+        ignore: match a.pairs("ignore")? {
+            all if all.is_empty() => None,
+            all => {
+                let get = |k: &str| all.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+                let place = match get("place") {
+                    Some("definition") => Place::Definition,
+                    Some("above") | None => Place::Above,
+                    Some("end") => Place::End,
+                    _ => return wrong("`place` is \"definition\", \"above\" or \"end\""),
+                };
+                let Some(text) = get("text") else { return wrong("`ignore` needs `text`") };
+                Some(Ignore { text: text.into(), place })
+            }
+        },
+        install: a.text("install")?,
+    };
+    if c.build.is_empty() == c.command.is_empty() {
+        return wrong("give either `build` or `command`");
+    }
+    if !c.build.is_empty() && c.engine != Some(Engine::Buck2) {
+        return wrong("`build` is for engine = \"buck2\"");
+    }
+    Ok(c)
+}
+
 /// How a file is made known to its neighbours, for languages where being listed
 /// in the build file is not enough (`mod foo;` in Rust).
 #[derive(Clone, Debug, Default)]
@@ -203,7 +319,7 @@ pub(crate) struct Args {
     pub values: Vec<(String, Value)>,
 }
 
-type Res<T> = Result<T, String>;
+pub(crate) type Res<T> = Result<T, String>;
 
 impl Args {
     pub fn take(&mut self, key: &str) -> Option<Value> {
@@ -284,7 +400,7 @@ impl Args {
             None => Ok(None),
             Some(s) => match Engine::from_name(&s) {
                 Some(e) => Ok(Some(e)),
-                None => self.wrong("engine", "\"buck2\" or \"bazel\""),
+                None => self.wrong("engine", "\"buck2\", \"bazel\" or \"cargo\""),
             },
         }
     }
@@ -388,6 +504,7 @@ impl Template {
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut t = Template::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         t.dir = dir.to_path_buf();
+        t.origin = Origin::of(dir);
         for l in &mut t.languages {
             let Some(name) = &l.syntax_file else { continue };
             match read_syntax(dir, name) {
@@ -409,9 +526,10 @@ impl Template {
                 t.warnings.push(format!("project \"{}\": no folder `{}`", p.name, p.files));
             }
         }
-        if let Some(p) = &mut t.packages {
+        for p in &mut t.packages {
+            let none = p.files.as_os_str().is_empty();
             p.files = dir.join(&p.files);
-            if !p.files.join(&p.manifest).is_file() {
+            if !none && !p.files.join(&p.manifest).is_file() {
                 let w = format!("packages: no `{}` in {}", p.manifest, p.files.display());
                 t.warnings.push(w);
             }
@@ -474,13 +592,14 @@ impl Template {
                         name,
                     });
                 }
+                "checker" => t.checkers.push(checker(&mut a)?),
                 "packages" => {
                     let name = a.need("name")?;
-                    t.packages = Some(Packages {
+                    t.packages.push(Packages {
                         label: a.str("label")?.unwrap_or_else(|| "package".into()),
                         dir: a.need("dir")?.trim_matches('/').to_string(),
                         manifest: a.need("manifest")?,
-                        files: a.need("files")?.into(),
+                        files: a.str("files")?.unwrap_or_default().into(),
                         engine: a.engine()?,
                         search: a.strs("search")?,
                         info: a.strs("info")?,
@@ -519,6 +638,11 @@ impl Template {
         Ok(t)
     }
 
+    /// Where people get packages from in a workspace of this kind.
+    pub fn packages(&self, engine: Engine) -> Option<&Packages> {
+        self.packages.iter().find(|p| p.engine.is_none_or(|e| e == engine))
+    }
+
     pub fn category(&self, name: &str) -> Option<&Category> {
         self.categories.iter().find(|c| c.name == name)
     }
@@ -533,7 +657,8 @@ impl Template {
         let more = self.packages.iter().flat_map(|p| {
             [&p.search, &p.info, &p.add, &p.remove, &p.update, &p.metadata, &p.sync].map(Vec::clone)
         });
-        cmds.chain(more).filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
+        let checks = self.checkers.iter().map(|c| c.command.clone());
+        cmds.chain(more).chain(checks).filter(|c| !c.is_empty()).map(|c| c.join(" ")).collect()
     }
 
     /// What `newer` could do to a computer that this one cannot.
@@ -683,12 +808,49 @@ pub fn ident(name: &str) -> String {
 pub struct Templates {
     pub all: Vec<Template>,
     pub errors: Vec<String>,
+    /// Which template someone picked, by the ending or name of a file.
+    pub chosen: BTreeMap<String, String>,
+}
+
+fn chosen() -> BTreeMap<String, String> {
+    let text = fs::read_to_string(dirs::choices_file()).unwrap_or_default();
+    let line = |l: &str| l.split_once(" = ").map(|(k, v)| (k.trim().into(), v.trim().into()));
+    text.lines().filter_map(line).collect()
+}
+
+/// Whose template it is. The first ones decide when two know the same file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// Made here, or changed here.
+    #[default]
+    Own,
+    /// Someone else's.
+    Shared,
+    /// As it comes with skedit.
+    Bundled,
+}
+
+impl Origin {
+    fn of(dir: &Path) -> Origin {
+        match () {
+            _ if share::can_update(dir) => Origin::Shared,
+            _ if builtin::is_untouched(dir) => Origin::Bundled,
+            _ => Origin::Own,
+        }
+    }
 }
 
 impl Templates {
     /// Loads the user's templates, installing the bundled ones first time around.
+    /// What someone made comes before what they got from others, and that before
+    /// what comes with skedit.
     pub fn load() -> Templates {
-        let mut out = Templates::default();
+        let mut out = Templates { chosen: chosen(), ..Templates::default() };
+        match Profile::mine() {
+            Some(Ok(p)) => p.own().for_each(|d| out.load_one(&d)),
+            Some(Err(e)) => out.errors.push(e),
+            None => {}
+        }
         for (kind, dir) in [
             ("proj_templates", dirs::project_templates()),
             ("lang_templates", dirs::language_templates()),
@@ -703,6 +865,9 @@ impl Templates {
             }
             out.load_dir(&dir);
         }
+        out.all.sort_by_key(|t| t.origin);
+        let mut names = HashSet::new();
+        out.all.retain(|t| names.insert(t.name.clone()));
         out
     }
 
@@ -715,14 +880,16 @@ impl Templates {
             .filter(|p| p.join(MANIFEST).is_file())
             .collect();
         dirs.sort();
-        for d in dirs {
-            match Template::load(&d) {
-                Ok(t) => {
-                    self.errors.extend(t.mistakes.iter().cloned());
-                    self.all.push(t);
-                }
-                Err(e) => self.errors.push(e),
+        dirs.iter().for_each(|d| self.load_one(d));
+    }
+
+    fn load_one(&mut self, dir: &Path) {
+        match Template::load(dir) {
+            Ok(t) => {
+                self.errors.extend(t.mistakes.iter().cloned());
+                self.all.push(t);
             }
+            Err(e) => self.errors.push(e),
         }
     }
 
@@ -781,155 +948,45 @@ impl Templates {
     }
 
     pub fn language(&self, path: &Path) -> Option<&Language> {
+        self.choice(path).or_else(|| self.languages(path).first().map(|(_, l)| *l))
+    }
+
+    /// The language someone picked for files like this one.
+    pub fn choice(&self, path: &Path) -> Option<&Language> {
+        let picked = self.chosen.get(&self.like(path)?)?;
+        self.languages(path).into_iter().find(|(t, _)| t.name == *picked).map(|(_, l)| l)
+    }
+
+    /// Everything that knows what to do with a file, best first.
+    pub fn languages(&self, path: &Path) -> Vec<(&Template, &Language)> {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return vec![] };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let all = || self.all.iter().flat_map(|t| t.languages.iter().map(move |l| (t, l)));
+        let named = all().filter(|(_, l)| l.filenames.iter().any(|f| f == name));
+        let by_ext = all().filter(|(_, l)| {
+            l.exts.iter().any(|e| e == ext) && !l.filenames.iter().any(|f| f == name)
+        });
+        named.chain(by_ext).collect()
+    }
+
+    /// What a choice is about: all files with this ending, or with this name.
+    pub fn like(&self, path: &Path) -> Option<String> {
         let name = path.file_name()?.to_str()?;
-        let langs = || self.all.iter().flat_map(|t| &t.languages);
-        langs().find(|l| l.filenames.iter().any(|f| f == name)).or_else(|| {
-            let ext = path.extension()?.to_str()?;
-            langs().find(|l| l.exts.iter().any(|e| e == ext))
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct Added {
-    pub template: Template,
-    pub dir: PathBuf,
-}
-
-/// Installs a template from a folder, a git URL, or `github:user/repo`.
-/// Append `@ref` to a remote one to pin a branch or tag.
-pub fn add(source: &str) -> Res<Added> {
-    let local = dirs::expand(source);
-    let staging = dirs::config().join(format!(".adding-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    let result = (|| {
-        if local.is_dir() {
-            if !local.join(MANIFEST).is_file() {
-                return Err(format!("{} has no {MANIFEST}", local.display()));
-            }
-            copy_dir(&local, &staging).map_err(|e| e.to_string())?;
-        } else {
-            clone(source, &staging)?;
+        let mut langs = self.all.iter().flat_map(|t| &t.languages);
+        if langs.any(|l| l.filenames.iter().any(|f| f == name)) {
+            return Some(name.into());
         }
-        if !staging.join(MANIFEST).is_file() {
-            return Err(format!("{source} has no {MANIFEST} at its top level"));
-        }
-        let template = Template::load(&staging)?;
-        check_name(&template.name)?;
-        let base = if template.projects.is_empty() && template.rules.is_empty() {
-            dirs::language_templates()
-        } else {
-            dirs::project_templates()
-        };
-        let dir = base.join(&template.name);
-        if dir.exists() {
-            return Err(format!(
-                "a template named \"{}\" is already installed. Remove it first: ske template rm {}",
-                template.name, template.name
-            ));
-        }
-        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-        fs::rename(&staging, &dir).map_err(|e| e.to_string())?;
-        Ok(Added { template: Template::load(&dir)?, dir })
-    })();
-    let _ = fs::remove_dir_all(&staging);
-    result
-}
+        path.extension()?.to_str().map(|e| format!(".{e}"))
+    }
 
-/// A template's name becomes a folder name, so it had better be one.
-fn check_name(name: &str) -> Res<()> {
-    let ok = !name.starts_with('.')
-        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'));
-    if ok { Ok(()) } else { Err(format!("\"{name}\" is not usable as a template name")) }
-}
-
-fn clone(source: &str, to: &Path) -> Res<()> {
-    let (url, git_ref) = match source.strip_prefix("github:") {
-        Some(repo) => match repo.split_once('@') {
-            Some((repo, r)) => (format!("https://github.com/{repo}"), Some(r.to_string())),
-            None => (format!("https://github.com/{repo}"), None),
-        },
-        // Only an `@` after the last `/` is a ref. `git@host:...` has one too.
-        None => match source.rsplit_once('@') {
-            Some((url, r)) if url.contains('/') && !r.contains(['/', ':']) => {
-                (url.to_string(), Some(r.to_string()))
-            }
-            _ => (source.to_string(), None),
-        },
-    };
-    if !url.contains(':') {
-        return Err(format!("{source} is neither a folder nor a git URL"));
+    /// Picks the template that decides for files like this one, from now on.
+    pub fn choose(&mut self, path: &Path, template: &str) -> io::Result<()> {
+        let Some(like) = self.like(path) else { return Ok(()) };
+        self.chosen.insert(like, template.into());
+        let lines: String = self.chosen.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        fs::create_dir_all(dirs::config())?;
+        fs::write(dirs::choices_file(), lines)
     }
-    let mut cmd = Command::new("git");
-    cmd.args(["clone", "--quiet", "--depth", "1"]);
-    if let Some(r) = &git_ref {
-        cmd.args(["--branch", r]);
-    }
-    cmd.arg("--").arg(&url).arg(to).env("GIT_TERMINAL_PROMPT", "0");
-    run(cmd)
-}
-
-fn run(mut cmd: Command) -> Res<()> {
-    let out = cmd.output().map_err(|e| format!("could not run git: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
-}
-
-/// How getting the latest version of a template went.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Updated {
-    Done(String),
-    /// The new version runs these programs, and the one that is here does not.
-    /// Nothing has changed yet. `update` it with this version to go on.
-    Asks {
-        commands: Vec<String>,
-        version: String,
-    },
-}
-
-/// Gets the latest version of a template that came from git. If that can run more
-/// than before, it stays as it is until someone agreed to that very version.
-pub fn update(t: &Template, agreed: Option<&str>) -> Res<Updated> {
-    if !t.dir.join(".git").exists() {
-        return Err(format!("\"{}\" did not come from git, nothing to update", t.name));
-    }
-    let git = |args: &[&str]| {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&t.dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
-        cmd
-    };
-    let ask = |args: &[&str]| -> Res<String> {
-        let out = git(args).output().map_err(|e| format!("git: {e}"))?;
-        match out.status.success() {
-            true => Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string()),
-            false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        }
-    };
-    if ask(&["symbolic-ref", "--quiet", "HEAD"]).is_err() {
-        return Ok(Updated::Done(format!("{}: stays at the version you chose", t.name)));
-    }
-    let before = ask(&["rev-parse", "HEAD"])?;
-    let version = match agreed {
-        Some(v) => v.to_string(),
-        None => {
-            run(git(&["fetch", "--quiet"]))?;
-            ask(&["rev-parse", "@{upstream}"])?
-        }
-    };
-    if before == version {
-        return Ok(Updated::Done(format!("{}: already up to date", t.name)));
-    }
-    let text = ask(&["show", &format!("{version}:{MANIFEST}")])?;
-    let newer = Template::parse(&text).map_err(|e| format!("the new {}: {e}", t.name))?;
-    let commands = t.gains(&newer);
-    if !commands.is_empty() && agreed.is_none() {
-        return Ok(Updated::Asks { commands, version });
-    }
-    run(git(&["merge", "--quiet", "--ff-only", &version]))?;
-    let short = |v: &str| v.get(..7).unwrap_or(v).to_string();
-    Ok(Updated::Done(format!("{}: {} -> {}", t.name, short(&before), short(&version))))
 }
 
 pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
@@ -960,6 +1017,8 @@ pub struct Settings {
     pub language_servers: bool,
     /// Run the language's formatter when saving.
     pub format_on_save: bool,
+    /// Run clippy and its like after saving.
+    pub check_on_save: bool,
     pub problems: Vec<String>,
 }
 
@@ -974,6 +1033,7 @@ impl Default for Settings {
             plain_above_mb: 4.0,
             language_servers: true,
             format_on_save: false,
+            check_on_save: true,
             problems: vec![],
         }
     }
@@ -991,6 +1051,8 @@ settings(
     plain_above_mb = 4,
     language_servers = True,
     format_on_save = False,
+    # Run clippy and its like after saving.
+    check_on_save = True,
     # What terminals start, like [\"zsh\"]. Empty is your usual shell.
     shell = [],
 )
@@ -1027,6 +1089,9 @@ impl Settings {
                 self.language_servers = a.bool("language_servers")?;
             }
             self.format_on_save = a.bool("format_on_save")?;
+            if a.values.iter().any(|(k, _)| k == "check_on_save") {
+                self.check_on_save = a.bool("check_on_save")?;
+            }
             if let Some((k, _)) = a.values.first() {
                 return Err(format!("there is no setting `{k}`"));
             }

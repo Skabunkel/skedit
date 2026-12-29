@@ -47,6 +47,16 @@ pub fn recent_file() -> PathBuf {
     config().join("recent-workspaces")
 }
 
+/// The profile in use: a repository with everything someone uses.
+pub fn profile() -> PathBuf {
+    config().join("profile")
+}
+
+/// Which template decides where several know the same files.
+pub fn choices_file() -> PathBuf {
+    config().join("choices")
+}
+
 pub fn settings_file() -> PathBuf {
     config().join("settings.star")
 }

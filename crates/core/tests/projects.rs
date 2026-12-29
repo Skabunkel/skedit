@@ -1,5 +1,6 @@
 //! Whole operations on real folders, using the bundled templates.
 
+use skedit_core::engine::Engine;
 use skedit_core::names::Names;
 use skedit_core::ops::{self, Plan};
 use skedit_core::template::{Kind, Templates};
@@ -31,11 +32,15 @@ fn templates() -> Arc<Templates> {
 }
 
 fn world(project: Option<(&str, &str)>) -> World {
+    world_for(Engine::Buck2, project)
+}
+
+fn world_for(engine: Engine, project: Option<(&str, &str)>) -> World {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("skedit-test-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    let (ws, _) = ops::new_workspace(&root, templates(), project).unwrap();
+    let (ws, _) = ops::new_workspace(&root, engine, templates(), project).unwrap();
     World { root: ws.root.clone(), ws }
 }
 

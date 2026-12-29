@@ -7,13 +7,15 @@
 //! fails, every file goes back to what it was.
 
 use crate::build::{Output, read_lines};
+use crate::cargo;
+use crate::engine::{Engine, on_path};
 use crate::export;
 use crate::info::{self, Link};
 use crate::json::{Json, obj};
 use crate::manifest;
 use crate::ops::{self, write_atomic};
 use crate::template::{Packages, fill, ident};
-use crate::workspace::{Label, Workspace};
+use crate::workspace::{Label, Target, Workspace};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{fs, thread};
 
 type Res<T> = Result<T, String>;
 
@@ -85,12 +87,6 @@ pub fn missing(from: &Packages) -> Option<(&str, &str)> {
     let gone = programs.map(String::as_str).find(|p| !on_path(p))?;
     let how = from.install.iter().find(|(p, _)| p == gone).map_or("", |(_, how)| how);
     Some((gone, how))
-}
-
-fn on_path(program: &str) -> bool {
-    let names = [program.to_string(), format!("{program}{}", env::consts::EXE_SUFFIX)];
-    let dirs = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&dirs).any(|d| names.iter().any(|n| d.join(n).is_file()))
 }
 
 /// Fills in a command. An argument about something that was not given is left
@@ -207,6 +203,9 @@ fn found(line: &str) -> Option<Found> {
 
 /// The label a package has, or will have.
 pub fn label(ws: &Workspace, from: &Packages, name: &str) -> Label {
+    if ws.engine == Engine::Cargo {
+        return cargo::elsewhere(name);
+    }
     let (cell, package) = ws.cell_and_package(&from.dir);
     Label { cell, package, name: name.into() }
 }
@@ -272,12 +271,150 @@ pub fn change(
 ) -> Res<String> {
     let dir = ws.root.join(&from.dir);
     let mut undo = Undo::new(&dir);
-    let result = attempt(ws, from, what, &mut undo, stop, say);
+    let result = match ws.engine {
+        Engine::Cargo => in_place(ws, from, what, &mut undo, stop, say),
+        _ => attempt(ws, from, what, &mut undo, stop, say),
+    };
     if result.is_err() {
         undo.run();
         ws.reload();
     }
     result
+}
+
+/// Is everything there that this needs, and does it make sense?
+fn check(from: &Packages, what: &Change) -> Res<()> {
+    if let Some((program, how)) = missing(from) {
+        let how = if how.is_empty() { String::new() } else { format!(". Install it with: {how}") };
+        return Err(format!("{program} is not installed{how}"));
+    }
+    if let Change::Add { name, version, features, .. } = what {
+        for part in [name, version, features] {
+            if part.starts_with('-') || part.contains(char::is_whitespace) {
+                return Err(format!("\"{part}\" will not do here"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the command that puts a package on a list. `sort` is for one that only
+/// some targets get: `dev`.
+fn get(runner: &mut Runner, from: &Packages, what: &Change, sort: &str) -> Res<()> {
+    let Change::Add { name, version, features, defaults, .. } = what else { return Ok(()) };
+    let package = if version.is_empty() { name.clone() } else { format!("{name}@{version}") };
+    let defaults = match defaults {
+        None => "",
+        Some(true) => "default",
+        Some(false) => "no-default",
+    };
+    let vars = [
+        ("package", package.as_str()),
+        ("name", name),
+        ("version", version),
+        ("features", features),
+        ("defaults", defaults),
+        ("sort", sort),
+    ];
+    runner.run(&from.add, &vars, false).map(drop)
+}
+
+/// The same for Cargo, where every project has a list of its own and nobody has
+/// to write rules.
+fn in_place(
+    ws: &mut Workspace,
+    from: &Packages,
+    what: &Change,
+    undo: &mut Undo,
+    stop: &AtomicBool,
+    say: &mut dyn FnMut(String),
+) -> Res<String> {
+    let root = ws.root.clone();
+    match what {
+        Change::Add { name, version, features, without, defaults, to } => {
+            check(from, what)?;
+            let it = label(ws, from, name);
+            let more = !version.is_empty() || !features.is_empty() || defaults.is_some();
+            let users: Vec<&Target> = match to {
+                Some(l) => vec![ws.target(l).ok_or_else(|| format!("no target {l}"))?.1],
+                None => ws.dependents(&it),
+            };
+            if users.is_empty() {
+                return Err(format!("Which project is {name} for? Cargo keeps no others"));
+            }
+            let has = |t: &&Target| t.deps.iter().any(|d| d.label == it);
+            let old = users.iter().all(has);
+            if old && !more && without.is_empty() {
+                return Err(format!("{} already depends on {name}", users[0].label));
+            }
+            // One project can have several targets, and still has one list.
+            let mut lists: Vec<(String, &str)> = Vec::new();
+            for t in users {
+                let sort = if cargo::table(t) == "dev-dependencies" { "dev" } else { "" };
+                let dir = t.label.package.clone();
+                match lists.iter_mut().find(|l| l.0 == dir) {
+                    Some(l) if sort.is_empty() => l.1 = "",
+                    Some(_) => {}
+                    None => lists.push((dir, sort)),
+                }
+            }
+            undo.keep(&root.join("Cargo.lock"));
+            for (dir, sort) in &lists {
+                let dir = root.join(dir);
+                let path = dir.join(&from.manifest);
+                undo.keep(&path);
+                if !without.is_empty() {
+                    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                    // Someone else may be the one who asked for it. That shows below.
+                    if let Some(text) = manifest::take_out(&text, name, without) {
+                        write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+                        say(format!("Turned off {} in {name}", without.join(", ")));
+                    }
+                }
+                if more || without.is_empty() {
+                    get(&mut Runner { dir: &dir, stop, say }, from, what, sort)?;
+                }
+            }
+            ws.reload();
+            let still = |f: &&String| ws.known.get(&it).is_some_and(|k| k.asked.contains(f));
+            if let Some(f) = without.iter().find(still)
+                && to.is_none()
+            {
+                return Err(format!("Cannot turn {f} off the way it is written. Do that by hand"));
+            }
+            let titled = titled(ws, from, name);
+            Ok(match to {
+                Some(to) if !old => format!("{to} now depends on {titled}"),
+                _ => format!("Changed the features of {titled}"),
+            })
+        }
+        Change::Remove { name } => {
+            let gone = label(ws, from, name);
+            let mut users = Vec::new();
+            while let Some(user) = ws.dependents(&gone).first().map(|t| t.label.clone()) {
+                let plan = ops::remove_dep(ws, &user, &gone)?;
+                plan.touches().for_each(|p| undo.keep(p));
+                plan.apply()?;
+                ws.reload();
+                if users.contains(&user) {
+                    return Err(format!("{user} keeps depending on {name}"));
+                }
+                users.push(user);
+            }
+            match users.is_empty() {
+                true => Err(format!("{name} is not here")),
+                false => Ok(format!("Removed {name}")),
+            }
+        }
+        Change::Update => {
+            check(from, what)?;
+            undo.keep(&root.join("Cargo.lock"));
+            Runner { dir: &root, stop, say }.run(&from.update, &[], false)?;
+            ws.reload();
+            Ok(format!("Updated everything from {}", from.name))
+        }
+        Change::Sync => Ok("Cargo needs no rules for that".into()),
+    }
 }
 
 fn attempt(
@@ -298,17 +435,7 @@ fn attempt(
     {
         return use_it(ws, from, name, to, undo);
     }
-    if let Some((program, how)) = missing(from) {
-        let how = if how.is_empty() { String::new() } else { format!(". Install it with: {how}") };
-        return Err(format!("{program} is not installed{how}"));
-    }
-    if let Change::Add { name, version, features, .. } = what {
-        for part in [name, version, features] {
-            if part.starts_with('-') || part.contains(char::is_whitespace) {
-                return Err(format!("\"{part}\" will not do here"));
-            }
-        }
-    }
+    check(from, what)?;
     let changed = is_change(ws, from, what);
     if let Change::Add { name, .. } = what
         && changed
@@ -333,25 +460,9 @@ fn attempt(
                 write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
                 (runner.say)(format!("Turned off {} in {name}", without.join(", ")));
             }
-            let package =
-                if version.is_empty() { name.clone() } else { format!("{name}@{version}") };
-            let vars = [
-                ("package", package.as_str()),
-                ("name", name),
-                ("version", version),
-                ("features", features),
-                (
-                    "defaults",
-                    match defaults {
-                        None => "",
-                        Some(true) => "default",
-                        Some(false) => "no-default",
-                    },
-                ),
-            ];
             let more = !version.is_empty() || !features.is_empty() || defaults.is_some();
             if more || without.is_empty() {
-                runner.run(&from.add, &vars, false)?;
+                get(&mut runner, from, what, "")?;
             }
         }
         Change::Remove { name } => {

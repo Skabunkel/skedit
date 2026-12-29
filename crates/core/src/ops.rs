@@ -3,9 +3,11 @@
 //! Each one works out a [`Plan`] first and touches nothing. Applying a plan
 //! either does all of it or puts everything back.
 
+use crate::cargo;
 use crate::dirs;
 use crate::engine::Engine;
 use crate::glob;
+use crate::manifest;
 use crate::starlark::BuildFile;
 use crate::template::{Category, Kind, Module, Templates, fill, ident};
 use crate::workspace::{Label, Project, Target, Workspace, has_ext, join, slashed};
@@ -190,8 +192,28 @@ impl<'a> Draft<'a> {
         Ok(out)
     }
 
+    fn cargo(&self) -> bool {
+        self.ws.engine == Engine::Cargo
+    }
+
+    /// Changes a file as text. `f` returns `None` when there is nothing to do.
+    fn edit_text(&mut self, path: &Path, f: impl FnOnce(&str) -> Option<String>) -> Res<bool> {
+        let new = f(&self.read(path)?);
+        let changed = new.is_some();
+        self.plan.writes.extend(new.map(|n| (path.to_path_buf(), n)));
+        Ok(changed)
+    }
+
+    /// The manifest that says who is in a Cargo workspace.
+    fn top(&self) -> PathBuf {
+        self.ws.root.join(cargo::MANIFEST)
+    }
+
     /// Puts `rel` in the target's build rule, unless a glob already covers it.
     fn list_file(&mut self, p: &Project, t: &Target, attr: &str, rel: &str) -> Res<()> {
+        if self.cargo() {
+            return Ok(());
+        }
         let name = &t.label.name;
         let how = self.edit_build(&p.build_file, |f| {
             let found = f.rule(name).map(|r| r.values(attr)).unwrap_or_default();
@@ -251,6 +273,10 @@ impl<'a> Draft<'a> {
     }
 
     fn declare(&mut self, p: &Project, t: &Target, m: &Module, rel: &str, line: &str) -> Res<()> {
+        if self.cargo() && cargo::stands_alone(rel) {
+            self.note(format!("Cargo finds {rel} by itself, as a target of its own"));
+            return Ok(());
+        }
         let is_root = m.parents.iter().any(|p| p.strip_prefix("{{dir}}/") == Some(split(rel).1));
         let Some((parent, name)) = self.module_parent(p, t, m, rel) else {
             if !is_root && t.attrs.get("crate_root").is_none_or(|r| r != &[rel]) {
@@ -326,6 +352,33 @@ impl<'a> Draft<'a> {
             })?;
             self.note(format!("{to} is now visible to {entry}"));
         }
+        Ok(())
+    }
+
+    /// The same for a package in a Cargo workspace. `dir` is where it is.
+    fn add_crate(
+        &mut self,
+        from: &Label,
+        dir: &str,
+        file: &Path,
+        table: &str,
+        to: &Label,
+    ) -> Res<()> {
+        let (tp, tt) = self.ws.target(to).ok_or_else(|| format!("no target {to}"))?;
+        if tt.kind != Kind::Library {
+            return Err(format!("{to} is a {}. Other targets cannot use it", tt.kind.name()));
+        }
+        if tp.dir == dir {
+            return Err(format!("{to} is the library {from} comes with"));
+        }
+        // Tests may go in circles, because nobody needs those.
+        if table == "dependencies" && self.ws.dep_path(to, from).is_some() {
+            return Err(format!("that would go in a circle: {to} already needs {from}"));
+        }
+        let top = self.read(&self.top())?;
+        let line = cargo::dependency(self.ws, &top, tt, dir, &tp.dir);
+        self.edit_text(file, |t| Some(manifest::add(t, table, &line)))?;
+        self.note(format!("{from} now depends on {to}"));
         Ok(())
     }
 
@@ -474,8 +527,11 @@ pub fn best_target<'a>(ws: &'a Workspace, path: &Path) -> Option<&'a Target> {
         let neighbours = t.sources.iter().any(|s| split(&s.path).0 == dir);
         1 + 2 * i32::from(at_home) + 4 * i32::from(neighbours)
     };
-    // On a tie the first one wins, so start with the project's main target.
+    // On a tie the first one wins, so start with the project's main target. With
+    // Cargo a program is often just the front of the library beside it.
+    let library = || p.targets.iter().find(|t| t.kind == Kind::Library);
     let main = p.targets.first().map(|_| crate::workspace::main_target(p));
+    let main = if ws.engine == Engine::Cargo { library().or(main) } else { main };
     let mut best: Option<(i32, &Target)> = None;
     for t in main.into_iter().chain(&p.targets) {
         let s = score(t);
@@ -562,6 +618,9 @@ pub fn add_file(ws: &Workspace, to: &Label, path: &Path, category: Option<&str>)
                 let raw = fs::read_to_string(&from);
                 fill(&raw.map_err(|e| format!("template file {}: {e}", from.display()))?, &vars)
             }
+            _ if d.cargo() && ["src/bin/", "examples/"].iter().any(|f| rel.starts_with(f)) => {
+                "fn main() {}\n".into()
+            }
             _ => String::new(),
         };
         d.note(format!("Created {}", d.show(&path)));
@@ -623,14 +682,21 @@ pub fn remove(ws: &Workspace, path: &Path, only: Option<&Label>, delete: bool) -
             for s in &gone {
                 hits += 1;
                 let name = &t.label.name;
-                d.edit_build(&p.build_file, |f| match s.globbed {
-                    // Once deleted, a glob stops matching by itself.
-                    true if delete => Ok(0),
-                    true => f.exclude_from_globs(name, &s.attr, &s.path),
-                    false => {
-                        f.remove_from_list(name, &s.attr, &|v| v.trim_start_matches("./") == s.path)
-                    }
-                })?;
+                if !d.cargo() {
+                    d.edit_build(&p.build_file, |f| match s.globbed {
+                        // Once deleted, a glob stops matching by itself.
+                        true if delete => Ok(0),
+                        true => f.exclude_from_globs(name, &s.attr, &s.path),
+                        false => f.remove_from_list(name, &s.attr, &|v| {
+                            v.trim_start_matches("./") == s.path
+                        }),
+                    })?;
+                } else if !delete && cargo::stands_alone(&s.path) {
+                    return Err(format!(
+                        "Cargo builds {} because of where it is. Move it, or delete it",
+                        s.path
+                    ));
+                }
                 d.note(format!("{} removed from {}", s.path, t.label));
                 let kept = |o: &Target| {
                     o.label != t.label
@@ -641,6 +707,11 @@ pub fn remove(ws: &Workspace, path: &Path, only: Option<&Label>, delete: bool) -
                     d.undeclare(p, t, m, &s.path)?;
                 }
             }
+        }
+    }
+    if delete && d.cargo() {
+        for p in &inside {
+            d.edit_text(&d.top(), |t| cargo::delist(t, &p.dir))?;
         }
     }
     if delete {
@@ -712,6 +783,16 @@ fn rename_sources(d: &mut Draft, p: &Project, old: &str, new: &str) -> Res<()> {
     };
     for t in &p.targets {
         let name = &t.label.name;
+        if d.cargo() {
+            // The manifest names files only when they are in unusual places.
+            let swap = |text: &str| {
+                let new = manifest::swap(text, &|_, v| moved(v).filter(|_| v.ends_with(".rs")));
+                (new != text).then_some(new)
+            };
+            if d.edit_text(&p.build_file, swap)? {
+                d.note(format!("{} updated", d.show(&p.build_file)));
+            }
+        }
         let mut n = 0;
         let mut attrs: Vec<&String> = t.sources.iter().map(|s| &s.attr).collect();
         // Attributes like `crate_root` name files too.
@@ -720,6 +801,7 @@ fn rename_sources(d: &mut Draft, p: &Project, old: &str, new: &str) -> Res<()> {
         );
         attrs.sort();
         attrs.dedup();
+        attrs.retain(|_| !d.cargo());
         for attr in attrs {
             let single = t.attrs.get(attr).filter(|v| v.len() == 1).and_then(|v| moved(&v[0]));
             n += d.edit_build(&p.build_file, |f| {
@@ -735,7 +817,7 @@ fn rename_sources(d: &mut Draft, p: &Project, old: &str, new: &str) -> Res<()> {
         let hits: Vec<_> = t.sources.iter().filter(|s| moved(&s.path).is_some()).cloned().collect();
         for s in hits {
             let Some(to) = moved(&s.path) else { continue };
-            if s.globbed {
+            if s.globbed && !d.cargo() {
                 let found = d.edit_build(&p.build_file, |f| {
                     Ok(f.rule(name).map(|r| r.values(&s.attr)).unwrap_or_default())
                 })?;
@@ -775,7 +857,37 @@ fn rename_sources(d: &mut Draft, p: &Project, old: &str, new: &str) -> Res<()> {
     Ok(())
 }
 
+/// In a Cargo workspace, packages find each other by path.
+fn move_crates(d: &mut Draft, from: &Path, to: &Path) -> Res<()> {
+    let ws = d.ws;
+    let (old, new) = (ws.relative(from), ws.relative(to));
+    let moved = |dir: &str| match dir.strip_prefix(&old) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{new}{rest}"),
+        _ => dir.to_string(),
+    };
+    let ours = ws.projects.iter().filter(|p| p.packages.is_none());
+    let own = ours.map(|p| (p.dir.clone(), p.build_file.clone()));
+    let mut all: BTreeMap<String, PathBuf> = own.collect();
+    all.insert(String::new(), d.top());
+    for (dir, file) in &all {
+        let edit = |t: &str| {
+            let new = cargo::repoint(t, dir, &moved(dir), &old, &new);
+            (new != t).then_some(new)
+        };
+        if d.edit_text(file, edit)? {
+            d.note(format!("{} updated", d.show(file)));
+        }
+    }
+    for dir in all.keys().filter(|dir| moved(dir) != **dir) {
+        d.edit_text(&d.top(), |t| cargo::enlist(t, &moved(dir)))?;
+    }
+    Ok(())
+}
+
 fn rename_packages(d: &mut Draft, from: &Path, to: &Path) -> Res<()> {
+    if d.cargo() {
+        return move_crates(d, from, to);
+    }
     let ws = d.ws;
     let inside = |p: &&Project| ws.root.join(&p.dir).starts_with(from);
     // Old package path to new, both as labels write them.
@@ -832,6 +944,11 @@ pub fn add_dep(ws: &Workspace, from: &Label, to: &Label) -> Res<Plan> {
         return Err(format!("{from} already depends on {to}"));
     }
     let mut d = Draft::new(ws);
+    if d.cargo() {
+        let (file, table) = (p.build_file.clone(), cargo::table(t));
+        d.add_crate(from, &p.dir, &file, table, to)?;
+        return Ok(d.finish());
+    }
     let rule = t.rule.as_ref().map(|(_, r)| r);
     let from = NewDep {
         label: from.clone(),
@@ -851,6 +968,16 @@ pub fn remove_dep(ws: &Workspace, from: &Label, to: &Label) -> Res<Plan> {
         return Err(format!("{from} does not depend on {to}"));
     }
     let mut d = Draft::new(ws);
+    if d.cargo() {
+        let name = raws[0];
+        if name.is_empty() {
+            return Err(format!("{to} is the library {from} comes with"));
+        }
+        let gone = d.edit_text(&p.build_file, |t| cargo::without(t, name))?;
+        d.note(format!("{} no longer depends on {name}", cargo::package_name(t)));
+        let odd = || format!("cannot tell where {} says that", d.show(&p.build_file));
+        return if gone { Ok(d.finish()) } else { Err(odd()) };
+    }
     let attr = t.rule.as_ref().map_or("deps", |(_, r)| &r.deps);
     let n = d.edit_build(&p.build_file, |f| {
         f.remove_from_list(&from.name, attr, &|v| raws.contains(&v))
@@ -908,6 +1035,11 @@ pub fn new_project(
     let mut d = Draft::new(ws);
     let (id, upper) = (ident(&name), ident(&name).to_uppercase());
     let vars = [("name", name.as_str()), ("ident", &id), ("IDENT", &upper), ("dir", dir)];
+    if d.cargo() {
+        let from = template.dir.join(&project.files);
+        new_crate(&mut d, dir, &from, project, &vars, deps)?;
+        return Ok(d.finish());
+    }
     let mut files = Vec::new();
     list_files(&template.dir.join(&project.files), "", &mut files)
         .map_err(|e| format!("template {spec}: {e}"))?;
@@ -978,6 +1110,109 @@ pub fn new_project(
     Ok(d.finish())
 }
 
+/// A package in a Cargo workspace. In one that is there already, a target.
+fn new_crate(
+    d: &mut Draft,
+    dir: &str,
+    from: &Path,
+    project: &crate::template::Project,
+    vars: &[(&str, &str)],
+    deps: &[Label],
+) -> Res<()> {
+    let (ws, name) = (d.ws, vars[0].1);
+    let folder = ws.root.join(dir);
+    let build_file = folder.join(cargo::MANIFEST);
+    let there = ws.projects.iter().find(|p| p.dir == dir);
+    let taken = |t: &Target| cargo::package_name(t) == name;
+    if there.is_none() && ws.targets().any(|(_, t)| taken(t)) {
+        return Err(format!("there already is a package called {name}"));
+    }
+    let mut files = Vec::new();
+    list_files(from, "", &mut files).map_err(|e| format!("{}: {e}", from.display()))?;
+    if there.is_none() && !files.iter().any(|(f, _)| f == cargo::MANIFEST) {
+        return Err(format!("a {} goes in a package that is there already", project.label));
+    }
+    let mut own = false;
+    for (rel, path) in files {
+        if rel == cargo::MANIFEST && there.is_some() {
+            continue;
+        }
+        let mut to = folder.join(fill(&rel, vars));
+        if to.exists() && rel == "src/main.rs" {
+            to = folder.join(format!("src/bin/{name}.rs"));
+        }
+        // An empty workspace has a manifest without a package.
+        if to == d.top() {
+            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let text = fill(&text, vars);
+            d.edit_text(&d.top(), |t| Some(format!("{}\n{t}", text.trim_end())))?;
+            own = true;
+            continue;
+        }
+        if to.exists() {
+            return Err(format!("{} already exists", d.show(&to)));
+        }
+        d.note(format!("Created {}", d.show(&to)));
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if d.plan.open.is_none() || rel.contains("src/") {
+            d.plan.open = Some(to.clone());
+        }
+        d.plan.writes.insert(to, fill(&text, vars));
+    }
+    if there.is_none() && !own && d.edit_text(&d.top(), |t| cargo::enlist(t, dir))? {
+        d.note(format!("{} updated", d.show(&d.top())));
+    }
+    // The file of a test is what it is called after.
+    let own = if project.name == "test" { vars[1].1 } else { name };
+    let label = Label { cell: String::new(), package: dir.into(), name: own.into() };
+    d.plan.notes.insert(0, format!("New {} {label}", project.label));
+    let table = if project.name == "test" { "dev-dependencies" } else { "dependencies" };
+    for dep in deps {
+        d.add_crate(&label, dir, &build_file, table, dep)?;
+    }
+    Ok(())
+}
+
+/// Takes a package out of a Cargo workspace, or a target out of a package.
+fn remove_crate(ws: &Workspace, p: &Project, t: &Target, delete: bool) -> Res<Plan> {
+    let mut d = Draft::new(ws);
+    let whole = p.targets.len() == 1 || t.kind == Kind::Library;
+    if !whole {
+        let root = t.attrs.get("crate_root").and_then(|v| v.first()).cloned().unwrap_or_default();
+        if !delete {
+            return Err(format!("Cargo builds {root} because it is there. Delete it instead"));
+        }
+        d.plan.deletes.push(ws.root.join(&p.dir).join(&root));
+        d.note(format!("Deleted {}", join(&p.dir, &root)));
+        return Ok(d.finish());
+    }
+    if p.dir.is_empty() {
+        return Err("that is the whole workspace".into());
+    }
+    let mine: Vec<&Label> = p.targets.iter().map(|t| &t.label).collect();
+    for (up, u) in ws.targets().filter(|(up, _)| up.dir != p.dir) {
+        for x in u.deps.iter().filter(|x| mine.contains(&&x.label)) {
+            // The targets of a package share this, so it can be gone already.
+            if d.edit_text(&up.build_file, |t| cargo::without(t, &x.raw))? {
+                d.note(format!("{} no longer depends on {}", up.dir, x.raw));
+            }
+        }
+    }
+    let listed = d.edit_text(&d.top(), |t| cargo::delist(t, &p.dir))?;
+    if !listed && !delete {
+        return Err(format!(
+            "{} is in the workspace because of a pattern in Cargo.toml. Delete it, or change that",
+            p.dir
+        ));
+    }
+    d.note(format!("Removed {}", p.dir));
+    if delete {
+        d.plan.deletes.push(ws.root.join(&p.dir));
+        d.note(format!("Deleted {}", p.dir));
+    }
+    Ok(d.finish())
+}
+
 fn list_files(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -1000,6 +1235,9 @@ pub fn remove_target(ws: &Workspace, label: &Label, force: bool, delete: bool) -
     if !users.is_empty() && !force {
         let all: Vec<_> = users.iter().map(|u| u.label.to_string()).collect();
         return Err(format!("{label} is still used by {}", all.join(", ")));
+    }
+    if ws.engine == Engine::Cargo {
+        return remove_crate(ws, p, t, delete);
     }
     let mut d = Draft::new(ws);
     for u in users {
@@ -1038,6 +1276,9 @@ pub fn remove_target(ws: &Workspace, label: &Label, force: bool, delete: bool) -
 pub fn rename_target(ws: &Workspace, label: &Label, name: &str) -> Res<Plan> {
     let (p, _) = need(ws, label)?;
     check_target_name(name)?;
+    if ws.engine == Engine::Cargo {
+        return Err("The code uses the names of crates too, so change this one by hand".into());
+    }
     if p.targets.iter().any(|t| t.label.name == name) {
         return Err(format!("{} already has a target called {name}", p.dir));
     }
@@ -1061,6 +1302,9 @@ pub fn rename_target(ws: &Workspace, label: &Label, name: &str) -> Res<Plan> {
 /// Formats build files. The plan only contains files that change.
 pub fn format(ws: &Workspace, paths: &[PathBuf]) -> Res<Plan> {
     let mut d = Draft::new(ws);
+    if d.cargo() && paths.iter().any(|p| ws.is_build_file(p)) {
+        return Err("There is no formatter for Cargo.toml".into());
+    }
     for path in paths {
         let before = d.read(path)?;
         let after =
@@ -1240,14 +1484,29 @@ pub fn first_project(root: &Path) -> String {
     format!("apps/{}", name.filter(|n| !n.is_empty()).unwrap_or_else(|| "hello".into()))
 }
 
-/// Creates a buck2 workspace, with a first project if `project` is given as
-/// (folder, `template:project`).
+/// What new workspaces are for, unless told otherwise: buck2, or Cargo where
+/// there is no buck2.
+pub fn usual_engine() -> Engine {
+    let plain = !Engine::Buck2.is_installed() && Engine::Cargo.is_installed();
+    if plain { Engine::Cargo } else { Engine::Buck2 }
+}
+
+const CARGO_WORKSPACE: &str = "[workspace]\nresolver = \"3\"\nmembers = []\n";
+
+/// Creates a workspace, with a first project if `project` is given as (folder,
+/// `template:project`).
 pub fn new_workspace(
     root: &Path,
+    engine: Engine,
     templates: Arc<Templates>,
     project: Option<(&str, &str)>,
 ) -> Res<(Workspace, Plan)> {
-    if let Some(e) = Engine::at(root) {
+    if engine == Engine::Bazel {
+        return Err("skedit cannot create workspaces for Bazel".into());
+    }
+    // buck2 can move in with Cargo.
+    let taken = Engine::at(root).filter(|e| *e != Engine::Cargo || engine == Engine::Cargo);
+    if let Some(e) = taken {
         return Err(format!("{} is already a {} workspace", root.display(), e.name()));
     }
     let existed = root.exists();
@@ -1258,14 +1517,19 @@ pub fn new_workspace(
             plan.writes.insert(path, text.into());
         }
     };
-    put(".buckconfig", BUCKCONFIG);
-    put(".buckroot", "");
-    put(".gitignore", "/buck-out\n");
-    if !root.join("toolchains/BUCK").exists() {
-        put("toolchains/demo/BUCK", DEMO_TOOLCHAINS);
-        put("toolchains/demo/others.bzl", OTHER_TOOLCHAINS);
+    if engine == Engine::Cargo {
+        put(cargo::MANIFEST, CARGO_WORKSPACE);
+        put(".gitignore", "/target\n");
+    } else {
+        put(".buckconfig", BUCKCONFIG);
+        put(".buckroot", "");
+        put(".gitignore", "/buck-out\n");
+        if !root.join("toolchains/BUCK").exists() {
+            put("toolchains/demo/BUCK", DEMO_TOOLCHAINS);
+            put("toolchains/demo/others.bzl", OTHER_TOOLCHAINS);
+        }
+        put("toolchains/BUCK", TOOLCHAINS);
     }
-    put("toolchains/BUCK", TOOLCHAINS);
     plan.notes.push(format!("New workspace in {}", root.display()));
     plan.apply()?;
     let ws = Workspace::open(root, templates.clone());

@@ -1,6 +1,7 @@
 //! Templates from git: an update must not run anything new without asking.
 
-use skedit_core::template::{self, Template, Updated};
+use skedit_core::share::{self, Updated};
+use skedit_core::template::Template;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, process};
@@ -57,12 +58,12 @@ fn with(more: &str) -> String {
 #[test]
 fn new_programs_wait_for_a_yes() {
     let r = Repos::new("ask", &with("lsp = [\"zls\"]"));
-    let done = template::update(&r.mine(), None).unwrap();
+    let done = share::update(&r.mine(), None).unwrap();
     assert!(matches!(done, Updated::Done(s) if s.contains("already")));
 
     // Nothing new to run: no questions.
     r.publish(&with("lsp = [\"zls\"], indent = \"  \""));
-    assert!(matches!(template::update(&r.mine(), None).unwrap(), Updated::Done(_)));
+    assert!(matches!(share::update(&r.mine(), None).unwrap(), Updated::Done(_)));
     assert_eq!(r.mine().languages[0].indent, "  ");
 
     for (more, new) in [
@@ -73,7 +74,7 @@ fn new_programs_wait_for_a_yes() {
     ] {
         r.publish(&with(more));
         let before = r.mine().commands();
-        let Updated::Asks { commands, version } = template::update(&r.mine(), None).unwrap() else {
+        let Updated::Asks { commands, version } = share::update(&r.mine(), None).unwrap() else {
             panic!("{more} was not asked about");
         };
         assert!(commands.len() == 1 && commands[0].starts_with(new), "{commands:?}");
@@ -81,13 +82,13 @@ fn new_programs_wait_for_a_yes() {
 
         // What comes after the question is not what was agreed to.
         r.publish(&with("lsp = [\"worse\"]"));
-        template::update(&r.mine(), Some(&version)).unwrap();
+        share::update(&r.mine(), Some(&version)).unwrap();
         assert!(!r.mine().commands().contains(&"worse".to_string()));
 
         git(&r.root.join("theirs"), &["commit", "-q", "--allow-empty", "-m", "y"]);
         r.publish(&with("lsp = [\"zls\"]"));
-        if let Updated::Asks { version, .. } = template::update(&r.mine(), None).unwrap() {
-            template::update(&r.mine(), Some(&version)).unwrap();
+        if let Updated::Asks { version, .. } = share::update(&r.mine(), None).unwrap() {
+            share::update(&r.mine(), Some(&version)).unwrap();
         }
         assert_eq!(r.mine().commands(), ["zls"]);
     }
@@ -97,6 +98,6 @@ fn new_programs_wait_for_a_yes() {
 fn a_broken_update_is_not_taken() {
     let r = Repos::new("broken", &with("lsp = [\"zls\"]"));
     r.publish("template(");
-    assert!(template::update(&r.mine(), None).is_err());
+    assert!(share::update(&r.mine(), None).is_err());
     assert_eq!(r.mine().commands(), ["zls"]);
 }

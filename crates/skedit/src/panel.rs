@@ -6,7 +6,7 @@ use crate::icons::{self, Icon};
 use crate::terminal::{self, Block, Screen, Spec, Terminal};
 use crate::theme;
 use crate::widgets::{self, MenuItem, item, menu_line};
-use crate::{debug, keys, launch, output, perf};
+use crate::{checks, debug, keys, launch, output, perf};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -31,6 +31,8 @@ pub enum Slot {
     /// What the debugger says.
     Console,
     Performance,
+    /// What checkers and language servers found.
+    Problems,
 }
 
 pub struct Panel {
@@ -188,6 +190,7 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
             Slot::Output => output::show(ui, app, acts),
             Slot::Console => debug::console(ui, app),
             Slot::Performance => perf::show(ui, app, acts),
+            Slot::Problems => checks::show(ui, app, acts),
             Slot::Terminal(id) => {
                 let Panel { terminals, grid, regular, .. } = &mut app.panel;
                 if let Some(t) = terminals.iter_mut().find(|t| t.id == id) {
@@ -322,6 +325,31 @@ fn tabs(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     };
     if tab(ui, wide, false, &t).response.clicked() {
         app.panel.show(Slot::Output);
+    }
+    let (errors, warnings) = app.checks.count();
+    let sub = match (errors, warnings) {
+        (0, 0) => String::new(),
+        (0, w) => crate::projects::plural(w, "warning"),
+        (e, 0) => crate::projects::plural(e, "error"),
+        (e, w) => format!(
+            "{}, {}",
+            crate::projects::plural(e, "error"),
+            crate::projects::plural(w, "warning")
+        ),
+    };
+    let t = Tab {
+        icon: icons::ALERT,
+        color: match (errors, warnings) {
+            (0, 0) => theme::TEXT3,
+            (0, _) => theme::AMBER,
+            _ => theme::RED,
+        },
+        title: "Problems",
+        sub: &sub,
+        on: app.panel.slot == Slot::Problems,
+    };
+    if tab(ui, wide, false, &t).response.clicked() {
+        app.panel.show(Slot::Problems);
     }
     if let Some(p) = &app.running.perf {
         let summary = perf::summary(p);

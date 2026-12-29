@@ -1,13 +1,16 @@
-//! The differences between buck2 and Bazel, all in one spot.
+//! The differences between buck2, Bazel and Cargo, all in one spot.
 
+use crate::cargo;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Buck2,
     Bazel,
+    /// Plain Rust, where the build files are for Cargo.
+    Cargo,
 }
 
 impl Engine {
@@ -18,15 +21,22 @@ impl Engine {
             Some(Engine::Buck2)
         } else if has(&["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]) {
             Some(Engine::Bazel)
+        } else if has(&[cargo::MANIFEST]) {
+            Some(Engine::Cargo)
         } else {
             None
         }
+    }
+
+    pub fn is_installed(self) -> bool {
+        on_path(self.name())
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Engine::Buck2 => "buck2",
             Engine::Bazel => "bazel",
+            Engine::Cargo => "cargo",
         }
     }
 
@@ -34,6 +44,7 @@ impl Engine {
         match name {
             "buck2" | "buck" => Some(Engine::Buck2),
             "bazel" => Some(Engine::Bazel),
+            "cargo" => Some(Engine::Cargo),
             _ => None,
         }
     }
@@ -42,6 +53,7 @@ impl Engine {
         let names: &[&str] = match self {
             Engine::Buck2 => &["BUCK.v2", "BUCK", "TARGETS.v2", "TARGETS"],
             Engine::Bazel => &["BUILD.bazel", "BUILD"],
+            Engine::Cargo => &[cargo::MANIFEST],
         };
         names.iter().map(|s| s.to_string()).collect()
     }
@@ -51,12 +63,14 @@ impl Engine {
         match self {
             Engine::Buck2 => "BUCK",
             Engine::Bazel => "BUILD.bazel",
+            Engine::Cargo => cargo::MANIFEST,
         }
     }
 
     pub fn public(self) -> &'static str {
         match self {
-            Engine::Buck2 => "PUBLIC",
+            // Cargo lets everyone in a workspace use everything.
+            Engine::Buck2 | Engine::Cargo => "PUBLIC",
             Engine::Bazel => "//visibility:public",
         }
     }
@@ -64,7 +78,7 @@ impl Engine {
     /// The visibility entry that lets one package in.
     pub fn visible_to(self, package: &str) -> String {
         match self {
-            Engine::Buck2 => format!("//{package}:"),
+            Engine::Buck2 | Engine::Cargo => format!("//{package}:"),
             Engine::Bazel => format!("//{package}:__pkg__"),
         }
     }
@@ -154,8 +168,24 @@ impl BuckConfig {
 }
 
 /// The nearest folder, going up from `dir`, that is the root of a build.
+///
+/// Where a workspace works with both, Cargo steps in on computers that do not
+/// have the other one.
 pub fn find_root(dir: &Path) -> Option<(PathBuf, Engine)> {
-    dir.ancestors().find_map(|d| Engine::at(d).map(|e| (d.to_path_buf(), e)))
+    let mut all = dir.ancestors().filter_map(|d| Engine::at(d).map(|e| (d.to_path_buf(), e)));
+    let main = all.find(|(_, e)| *e != Engine::Cargo);
+    let plain = || cargo::root(dir).map(|d| (d, Engine::Cargo));
+    match main {
+        Some((_, e)) if !e.is_installed() => plain().or(main),
+        Some(_) => main,
+        None => plain(),
+    }
+}
+
+pub(crate) fn on_path(program: &str) -> bool {
+    let names = [program.to_string(), format!("{program}{}", env::consts::EXE_SUFFIX)];
+    let dirs = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&dirs).any(|d| names.iter().any(|n| d.join(n).is_file()))
 }
 
 #[cfg(test)]

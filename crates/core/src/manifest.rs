@@ -1,9 +1,281 @@
-//! Turning features off in a `Cargo.toml`. Cargo itself can only turn them on.
+//! Reading and changing `Cargo.toml`.
 //!
-//! Only the names that have to go are cut out. Comments, spacing and whatever
-//! else is said about a package stay as they are.
+//! Changes touch only what they are about. Comments, spacing and whatever else is
+//! in the file stay as they are.
 
+use crate::json::Json;
 use std::ops::Range;
+
+/// The whole file as data. Tables are objects, and `[[x]]` are lists of those.
+pub fn read(s: &str) -> Result<Json, String> {
+    let mut out = Json::Obj(vec![]);
+    let mut section: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while let Some(all) = statement(s, at) {
+        at = all.end;
+        let fail = |what: &str| format!("{}: {what}", s[..all.start].matches('\n').count() + 1);
+        let text = &s[all.clone()];
+        if text.starts_with('[') {
+            let list = text.strip_prefix("[[").and_then(|t| t.strip_suffix("]]"));
+            let name = list.or_else(|| text.strip_prefix('[')?.strip_suffix(']'));
+            section = path(name.ok_or_else(|| fail("this section has no end"))?);
+            let slot = slot(&mut out, &section).ok_or_else(|| fail("this is something else"))?;
+            match (list, &mut *slot) {
+                (Some(_), Json::Arr(a)) => a.push(Json::Obj(vec![])),
+                (Some(_), j) => *j = Json::Arr(vec![Json::Obj(vec![])]),
+                (None, j @ Json::Null) => *j = Json::Obj(vec![]),
+                _ => {}
+            }
+            continue;
+        }
+        let (key, value) =
+            pair(s, all.clone()).ok_or_else(|| fail("expected `name = value` here"))?;
+        let mut place = section.clone();
+        place.extend(path(&s[key]));
+        let slot = slot(&mut out, &place).ok_or_else(|| fail("this is something else"))?;
+        *slot = data(s, value).ok_or_else(|| fail("cannot read this value"))?;
+    }
+    Ok(out)
+}
+
+/// The place for something, made when it is not there. Of a list, the last one.
+fn slot<'a>(mut j: &'a mut Json, path: &[&str]) -> Option<&'a mut Json> {
+    for key in path {
+        if let Json::Arr(a) = j {
+            j = a.last_mut()?;
+        }
+        if j.is_null() {
+            *j = Json::Obj(vec![]);
+        }
+        let Json::Obj(o) = j else { return None };
+        let i = o.iter().position(|(k, _)| k == key).unwrap_or_else(|| {
+            o.push((key.to_string(), Json::Null));
+            o.len() - 1
+        });
+        j = &mut o[i].1;
+    }
+    Some(j)
+}
+
+fn data(s: &str, value: Range<usize>) -> Option<Json> {
+    let text = &s[value.clone()];
+    let inside = value.start + 1..value.end.max(value.start + 2) - 1;
+    Some(match text.chars().next()? {
+        '"' | '\'' => Json::Str(plain(text)?),
+        '[' if text.len() > 1 && text.ends_with(']') => {
+            Json::Arr(entries(s, inside).into_iter().map(|e| data(s, e)).collect::<Option<_>>()?)
+        }
+        '{' if text.len() > 1 && text.ends_with('}') => {
+            let mut out = Json::Obj(vec![]);
+            for e in entries(s, inside) {
+                let (key, value) = pair(s, e)?;
+                *slot(&mut out, &path(&s[key]))? = data(s, value)?;
+            }
+            out
+        }
+        '[' | '{' => return None,
+        _ => match text {
+            "true" => Json::Bool(true),
+            "false" => Json::Bool(false),
+            _ => text.parse().map_or_else(|_| Json::Str(text.into()), Json::Num),
+        },
+    })
+}
+
+/// What a quoted string says.
+fn plain(text: &str) -> Option<String> {
+    let quote = &text[..1];
+    let long = quote.repeat(3);
+    let inner = match text.strip_prefix(&long) {
+        Some(t) => t.strip_suffix(&long)?.trim_start_matches('\n'),
+        None => text.strip_prefix(quote)?.strip_suffix(quote)?,
+    };
+    if quote == "'" || !inner.contains('\\') {
+        return Some(inner.into());
+    }
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'u' => {
+                let hex: String = chars.by_ref().take(4).collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Changes strings, given where they are and what they say.
+pub fn swap(s: &str, f: &dyn Fn(&[&str], &str) -> Option<String>) -> String {
+    fn walk<'a>(
+        s: &'a str,
+        at: &[&'a str],
+        value: Range<usize>,
+        out: &mut Vec<(Range<usize>, String)>,
+        f: &dyn Fn(&[&str], &str) -> Option<String>,
+    ) {
+        let inside = value.start + 1..value.end.max(value.start + 2) - 1;
+        match s[value.clone()].chars().next() {
+            Some('"' | '\'') if value.len() > 1 => {
+                out.extend(f(at, &s[inside.clone()]).map(|new| (inside, new)));
+            }
+            Some('[') => entries(s, inside).into_iter().for_each(|e| walk(s, at, e, out, f)),
+            Some('{') => {
+                for (key, value) in entries(s, inside).into_iter().filter_map(|e| pair(s, e)) {
+                    let mut at = at.to_vec();
+                    at.extend(path(&s[key]));
+                    walk(s, &at, value, out, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut edits = Vec::new();
+    for (section, all) in statements(s) {
+        if let Some((key, value)) = pair(s, all) {
+            let mut at = section;
+            at.extend(path(&s[key]));
+            walk(s, &at, value, &mut edits, f);
+        }
+    }
+    let mut out = s.to_string();
+    edits.into_iter().rev().for_each(|(r, new)| out.replace_range(r, &new));
+    out
+}
+
+/// Every `name = value`, with the section it is in.
+fn statements(s: &str) -> Vec<(Vec<&str>, Range<usize>)> {
+    let (mut section, mut at, mut out) = (Vec::new(), 0, Vec::new());
+    while let Some(all) = statement(s, at) {
+        at = all.end;
+        if s[all.clone()].starts_with('[') {
+            section = path(s[all].trim_matches(['[', ']']));
+        } else {
+            out.push((section.clone(), all));
+        }
+    }
+    out
+}
+
+/// The end of the line something is on, with its line break.
+fn line_end(s: &str, at: usize) -> usize {
+    s[at..].find('\n').map_or(s.len(), |i| at + i + 1)
+}
+
+/// Puts a line at the end of a section, which is made when there is none.
+pub fn add(s: &str, section: &str, line: &str) -> String {
+    let want = path(section);
+    let mut at = 0;
+    let mut end = None;
+    let mut here = false;
+    while let Some(all) = statement(s, at) {
+        at = all.end;
+        if s[all.clone()].starts_with('[') {
+            let single = !s[all.clone()].starts_with("[[");
+            here = single && path(s[all.clone()].trim_matches(['[', ']'])) == want;
+        }
+        if here {
+            end = Some(line_end(s, all.end));
+        }
+    }
+    let nl = if s.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = s.to_string();
+    match end {
+        Some(end) => {
+            let before = if s[..end].ends_with('\n') { "" } else { nl };
+            out.insert_str(end, &format!("{before}{line}{nl}"));
+        }
+        None => {
+            let kept = out.trim_end().len();
+            out.truncate(kept);
+            let gap = if out.is_empty() { String::new() } else { format!("{nl}{nl}") };
+            out.push_str(&format!("{gap}[{section}]{nl}{line}{nl}"));
+        }
+    }
+    out
+}
+
+/// Takes `name` out of a section, however it is written. None when it is not there.
+pub fn remove(s: &str, section: &str, name: &str) -> Option<String> {
+    let mut want = path(section);
+    want.push(name);
+    let mut gone: Vec<Range<usize>> = Vec::new();
+    let line = |at: usize| s[..at].rfind('\n').map_or(0, |i| i + 1);
+    let mut at = 0;
+    let mut here: Vec<&str> = Vec::new();
+    let mut table = false;
+    while let Some(all) = statement(s, at) {
+        at = all.end;
+        let text = &s[all.clone()];
+        if text.starts_with('[') {
+            here = path(text.trim_matches(['[', ']']));
+            table = here.starts_with(&want);
+            if table {
+                gone.push(line(all.start)..line_end(s, all.end));
+            }
+            continue;
+        }
+        if table {
+            if let Some(g) = gone.last_mut() {
+                g.end = line_end(s, all.end);
+            }
+            continue;
+        }
+        let Some((key, _)) = pair(s, all.clone()) else { continue };
+        let mut place = here.clone();
+        place.extend(path(&s[key]));
+        if place.starts_with(&want) {
+            gone.push(line(all.start)..line_end(s, all.end));
+        }
+    }
+    if gone.is_empty() {
+        return None;
+    }
+    let mut out = s.to_string();
+    for mut g in gone.into_iter().rev() {
+        // No two blank lines where a table was.
+        while out[..g.start].ends_with("\n\n") && out[g.end..].starts_with('\n') {
+            g.end += 1;
+        }
+        out.replace_range(g, "");
+    }
+    Some(out)
+}
+
+/// Puts something on a list of strings, on a line of its own when the others are.
+/// None when there is no such list.
+pub fn add_to_list(s: &str, list: &[&str], item: &str) -> Option<String> {
+    let (value, last) = statements(s).into_iter().find_map(|(mut place, all)| {
+        let (key, value) = pair(s, all)?;
+        place.extend(path(&s[key]));
+        let text = &s[value.clone()];
+        let ok = place == list && text.starts_with('[') && text.ends_with(']') && text.len() > 1;
+        let last = ok.then(|| entries(s, value.start + 1..value.end - 1).pop())?;
+        Some((value, last))
+    })?;
+    let mut out = s.to_string();
+    let Some(last) = last else {
+        out.replace_range(value, &format!("[\"{item}\"]"));
+        return Some(out);
+    };
+    let start = s[..last.start].rfind('\n').map_or(0, |i| i + 1);
+    let lead = &s[start..last.start];
+    let text = match lead.trim().is_empty() && start > value.start {
+        true => format!(",\n{lead}\"{item}\""),
+        false => format!(", \"{item}\""),
+    };
+    out.insert_str(last.end, &text);
+    Some(out)
+}
 
 /// Takes features away from a package on the list. None when it is not listed in
 /// a way we know, or does not have all of them.
@@ -194,6 +466,20 @@ fn path(s: &str) -> Vec<&str> {
     out
 }
 
+/// Takes a string off a list. None when it is not on there.
+pub fn remove_from_list(s: &str, list: &[&str], item: &str) -> Option<String> {
+    let hit = statements(s).into_iter().find_map(|(mut place, all)| {
+        let (key, value) = pair(s, all)?;
+        place.extend(path(&s[key]));
+        let ok = place == list && s[value.clone()].starts_with('[') && value.len() > 1;
+        let all = ok.then(|| entries(s, value.start + 1..value.end - 1))?;
+        all.into_iter().find(|e| unquote(&s[e.clone()]) == item)
+    })?;
+    let mut out = s.to_string();
+    cut(&mut out, hit);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +505,82 @@ mod tests {
         assert_eq!(without(&all, &["four"]), None);
         assert_eq!(without(&all, &["one", "four"]), None);
         assert_eq!(take_out(&all, "b", &["one".into()]), None);
+    }
+
+    const TOML: &str = r#"# mine
+[workspace]
+members = [
+    "app", # this one
+    "libs/*",
+]
+[package]
+name = "a" # x = "y"
+"quoted key" = 'C:\new'
+edition.workspace = true
+[[bin]]
+name = "one"
+[[bin]]
+name = "two"
+[dependencies]
+b = { path = "../b", features = ["x", "y"] }
+c = "1.0"
+
+[dependencies.d]
+path = "../d"
+version = "2"
+
+[target.'cfg(unix)'.dependencies]
+e = "1"
+"#;
+
+    #[test]
+    fn reads_what_cargo_reads() {
+        let j = read(TOML).unwrap();
+        let members: Vec<_> = j.path("workspace/members").arr().iter().map(|m| m.str()).collect();
+        assert_eq!(members, [Some("app"), Some("libs/*")]);
+        assert_eq!(j.path("package/quoted key").str(), Some("C:\\new"));
+        assert_eq!(*j.path("package/edition/workspace"), Json::Bool(true));
+        assert_eq!(j.get("bin").arr()[1].get("name").str(), Some("two"));
+        assert_eq!(j.path("dependencies/b/features").arr().len(), 2);
+        assert_eq!(j.path("dependencies/d/path").str(), Some("../d"));
+        assert_eq!(j.get("target").get("cfg(unix)").path("dependencies/e").str(), Some("1"));
+        assert_eq!(read("a = \"x\\ty\\u00e9\"").unwrap().get("a").str(), Some("x\tyé"));
+        for (bad, line) in
+            [("[a", 1), ("\nb", 2), ("a = [", 1), ("a = {", 1), ("a = 1\na.b = 2", 2)]
+        {
+            let e = read(bad).unwrap_err();
+            assert!(e.starts_with(&format!("{line}:")), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn small_changes_stay_small() {
+        let new = add(TOML, "dependencies", "z = \"3\"");
+        assert_eq!(new, TOML.replace("c = \"1.0\"\n", "c = \"1.0\"\nz = \"3\"\n"));
+        let new = add("[package]\nname = \"a\"\n\n", "dependencies", "z = \"3\"");
+        assert_eq!(new, "[package]\nname = \"a\"\n\n[dependencies]\nz = \"3\"\n");
+        assert_eq!(add("[dependencies]", "dependencies", "z = 1"), "[dependencies]\nz = 1\n");
+
+        assert_eq!(remove(TOML, "dependencies", "c").unwrap(), TOML.replace("c = \"1.0\"\n", ""));
+        let table = "\n[dependencies.d]\npath = \"../d\"\nversion = \"2\"\n";
+        assert_eq!(remove(TOML, "dependencies", "d").unwrap(), TOML.replace(table, ""));
+        assert_eq!(remove(TOML, "dependencies", "e"), None);
+
+        let new = add_to_list(TOML, &["workspace", "members"], "new").unwrap();
+        assert_eq!(new, TOML.replace("\"libs/*\",", "\"libs/*\",\n    \"new\","));
+        let one = add_to_list("a = [\"x\"]", &["a"], "y").unwrap();
+        assert_eq!(one, "a = [\"x\", \"y\"]");
+        assert_eq!(add_to_list("a = []", &["a"], "y").unwrap(), "a = [\"y\"]");
+        assert_eq!(add_to_list("a = 1", &["a"], "y"), None);
+        let less = remove_from_list(TOML, &["workspace", "members"], "libs/*").unwrap();
+        assert_eq!(less, TOML.replace("    \"libs/*\",\n", ""));
+        assert_eq!(remove_from_list("a = [\"x\", \"y\"]", &["a"], "x").unwrap(), "a = [\"y\"]");
+        assert_eq!(remove_from_list(TOML, &["workspace", "members"], "x"), None);
+
+        let new = swap(TOML, &|at, text| {
+            (at.last() == Some(&"path")).then(|| text.replace("..", "../.."))
+        });
+        assert_eq!(new, TOML.replace("../", "../../"));
     }
 
     #[test]

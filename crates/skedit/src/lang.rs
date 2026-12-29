@@ -28,6 +28,8 @@ pub struct Servers {
     /// Ones that would not start or gave up. Not tried again until asked.
     pub failed: HashMap<String, String>,
     pub problems: HashMap<PathBuf, (bool, Vec<Diagnostic>)>,
+    /// The files they have said something new about.
+    pub news: HashSet<PathBuf>,
     /// Finding out what packages there are, for servers to know them too.
     learning: Option<Receiver<bool>>,
     /// Lists of packages we have asked about.
@@ -94,7 +96,7 @@ impl Servers {
     /// clone. The server can start without them.
     fn learn(&mut self, ctx: &Context, ws: &Workspace, lang: &Language) {
         let owns = |t: &&Template| t.languages.iter().any(|l| l.name == lang.name);
-        if let Some(from) = ws.templates.all.iter().find(owns).and_then(|t| t.packages.as_ref()) {
+        if let Some(from) = ws.templates.all.iter().find(owns).and_then(|t| t.packages(ws.engine)) {
             self.learn_from(ctx, ws, from);
         }
     }
@@ -133,7 +135,8 @@ impl Servers {
     fn start(&mut self, ctx: &Context, ws: &Workspace, lang: &Language) -> bool {
         self.learn(ctx, ws, lang);
         let dir = export::dir(ws).display().to_string();
-        let vars = [("generated", dir.as_str())];
+        let project = export::project_file(ws, lang).display().to_string();
+        let vars = [("generated", dir.as_str()), ("project", project.as_str())];
         // A missing description makes a server less clever, not useless.
         let _ = export::write(ws, lang);
         let command: Vec<String> = lang.lsp.iter().map(|a| fill(a, &vars)).collect();
@@ -199,6 +202,7 @@ impl Servers {
                     Event::Ready => s.ready = true,
                     Event::Status(t) => s.busy = t,
                     Event::Diagnostics(path, list) => {
+                        self.news.insert(path.clone());
                         self.problems.insert(path, (s.client.utf8(), list));
                     }
                     Event::Exited(why) => gone.push((key.clone(), format!("{}: {why}", s.name))),
@@ -211,10 +215,6 @@ impl Servers {
             self.failed.insert(key, why);
         }
         out
-    }
-
-    pub fn problems_in(&self, path: Option<&PathBuf>) -> (bool, &[Diagnostic]) {
-        path.and_then(|p| self.problems.get(p)).map_or((true, &[]), |(u, d)| (*u, d.as_slice()))
     }
 
     pub fn ask(

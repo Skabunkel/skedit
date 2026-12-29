@@ -3,6 +3,7 @@
 //! Only lines on screen are laid out, and only the visible part of very long
 //! ones, so a file costs the same to show whatever its size.
 
+use crate::checks::color as color_of;
 use crate::doc::{Doc, LONG_LINE, Move, Reveal, decode};
 use crate::theme;
 use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
@@ -11,8 +12,8 @@ use eframe::egui::{
     Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 use skedit_core::dap::Breakpoint;
+use skedit_core::findings::Severity;
 use skedit_core::highlight::Class;
-use skedit_core::lsp::{Diagnostic, Severity};
 use std::sync::Arc;
 
 /// Room for breakpoints, left of the line numbers.
@@ -20,9 +21,7 @@ const SIDE: f32 = 14.0;
 
 pub struct Look<'a> {
     pub font_size: f32,
-    pub problems: &'a [Diagnostic],
-    /// Whether problem columns count bytes.
-    pub utf8: bool,
+    pub marks: &'a [Mark],
     /// Text to mark everywhere, and whether to ignore case.
     pub needle: Option<(&'a str, bool)>,
     /// A list is open at the cursor and wants the arrow keys.
@@ -31,6 +30,13 @@ pub struct Look<'a> {
     pub breaks: &'a [(Breakpoint, bool)],
     /// Where the program stopped. False: it is further on, in something this calls.
     pub here: Option<(u32, bool)>,
+}
+
+/// Something wrong, by where it starts and ends.
+pub struct Mark {
+    pub at: std::ops::Range<u64>,
+    pub lines: std::ops::RangeInclusive<u64>,
+    pub severity: Severity,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -334,22 +340,17 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
         tp.galley(pos2(x0 + r.x, y + mid), r.galley.clone(), theme::TEXT);
 
         let mut worst: Option<Severity> = None;
-        for d in look.problems.iter().filter(|d| (d.start.line..=d.end.line).contains(&(*n as u32)))
-        {
-            if u64::from(d.start.line) == *n && (worst.is_none() || d.severity == Severity::Error) {
+        for d in look.marks.iter().filter(|d| d.lines.contains(n)) {
+            if d.lines.start() == n && worst.is_none_or(|w| d.severity < w) {
                 worst = Some(d.severity);
             }
-            let a = if u64::from(d.start.line) == *n {
-                doc.offset_of(d.start, look.utf8)
-            } else {
-                start
-            };
-            let b = if u64::from(d.end.line) == *n { doc.offset_of(d.end, look.utf8) } else { end };
+            let a = if d.lines.start() == n { d.at.start } else { start };
+            let b = if d.lines.end() == n { d.at.end } else { end };
             let (a, b) = (r.x_of(a), r.x_of(b));
-            wave(&tp, x0 + a, x0 + b.max(a + char_w), y + row_h - 3.0, severity(d.severity));
+            wave(&tp, x0 + a, x0 + b.max(a + char_w), y + row_h - 3.0, color_of(d.severity));
         }
         let color = match worst {
-            Some(s) => severity(s),
+            Some(s) => color_of(s),
             None if *n == cursor_line => theme::TEXT2,
             None => theme::FAINT,
         };
@@ -409,14 +410,6 @@ pub fn show(ui: &mut Ui, id: Id, doc: &mut Doc, look: &Look, menu: impl FnOnce(&
     out
 }
 
-fn severity(s: Severity) -> Color32 {
-    match s {
-        Severity::Error => theme::RED,
-        Severity::Warning => theme::AMBER,
-        Severity::Hint => theme::SLATE,
-    }
-}
-
 fn wave(p: &egui::Painter, a: f32, b: f32, y: f32, color: Color32) {
     let clip = p.clip_rect();
     let (a, b) = (a.max(clip.left() - 4.0), b.min(clip.right() + 4.0));
@@ -438,13 +431,13 @@ fn scroll_bar(ui: &Ui, id: Id, bar: Rect, doc: &mut Doc, look: &Look, row_h: f32
     let max_top = max_top(doc, row_h, view);
     let total = max_top + f64::from(view);
     let p = ui.painter();
-    for d in look.problems {
-        let t = f64::from(d.start.line) * f64::from(row_h) / total;
+    for d in look.marks {
+        let t = *d.lines.start() as f64 * f64::from(row_h) / total;
         let y = bar.top() + (t * f64::from(bar.height())) as f32;
         p.rect_filled(
             Rect::from_min_size(pos2(bar.left() + 2.0, y), vec2(8.0, 2.0)),
             0,
-            severity(d.severity),
+            color_of(d.severity),
         );
     }
     if max_top <= 0.0 {

@@ -1,9 +1,12 @@
-//! Running buck2 or bazel, and making sense of what they print.
+//! Running buck2, Bazel or Cargo, and making sense of what they print.
 
+use crate::cargo;
 use crate::engine::Engine;
+use crate::json::Json;
+use crate::template::Kind;
 use crate::workspace::{Label, Workspace};
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -46,6 +49,13 @@ pub struct Job {
 pub fn command(ws: &Workspace, verb: Verb, targets: &[Label], extra: &[String]) -> Command {
     let mut cmd = Command::new(ws.engine.name());
     cmd.arg(verb.name()).current_dir(&ws.root);
+    if ws.engine == Engine::Cargo {
+        cmd.args(cargo_targets(ws, verb, targets));
+        if !extra.is_empty() {
+            cmd.arg("--").args(extra);
+        }
+        return cmd;
+    }
     if targets.is_empty() {
         cmd.arg("//...");
     }
@@ -54,6 +64,34 @@ pub fn command(ws: &Workspace, verb: Verb, targets: &[Label], extra: &[String]) 
         cmd.arg("--").args(extra);
     }
     cmd
+}
+
+/// The folder a program expects to start in. Cargo starts tests in the folder of
+/// their package, and everything else where you are.
+pub fn starts_in(ws: &Workspace, l: &Label) -> PathBuf {
+    match ws.target(l) {
+        Some((p, t)) if ws.engine == Engine::Cargo && t.kind != Kind::Binary => {
+            ws.root.join(&p.dir)
+        }
+        _ => ws.root.clone(),
+    }
+}
+
+fn cargo_targets(ws: &Workspace, verb: Verb, targets: &[Label]) -> Vec<String> {
+    let known: Vec<_> = targets.iter().filter_map(|l| ws.target(l)).map(|(_, t)| t).collect();
+    let all = (verb == Verb::Build).then(|| "--all-targets".to_string());
+    match &known[..] {
+        [] => ["--workspace".to_string()].into_iter().chain(all).collect(),
+        [one] => cargo::selector(one),
+        // Cargo picks targets for all packages at once, so here it is all of each.
+        many => {
+            let mut names: Vec<&str> = many.iter().map(|t| cargo::package_name(t)).collect();
+            names.sort_unstable();
+            names.dedup();
+            let names = names.iter().flat_map(|n| ["-p".to_string(), n.to_string()]);
+            names.chain(all).collect()
+        }
+    }
 }
 
 fn spawn(cmd: &mut Command, program: &str) -> Result<Child, String> {
@@ -130,30 +168,55 @@ impl Job {
         let mut cmd = Command::new(name);
         cmd.current_dir(&ws.root);
         let label = target.to_string();
-        let buck = ws.engine == Engine::Buck2;
+        // What these say about programs is not for people.
+        let quiet = ws.engine != Engine::Bazel;
+        let engine = ws.engine;
+        // The file the program starts in, and whether it is for tests.
+        let wanted = ws.target(&target).filter(|_| engine == Engine::Cargo).map(|(p, t)| {
+            let root = t.attrs.get("crate_root").and_then(|r| r.first());
+            (Path::new(&p.dir).join(root.map_or("", String::as_str)), t.kind != Kind::Binary)
+        });
         match ws.engine {
             Engine::Buck2 => cmd.args(["run", "--emit-shell", &label]),
             Engine::Bazel => cmd.args(["build", "-c", "dbg", &label]),
+            Engine::Cargo => {
+                let (_, t) = ws.target(&target).ok_or_else(|| format!("no target {label}"))?;
+                // Tests are programs as well, and people want to look into them.
+                let test = t.kind != Kind::Binary;
+                cmd.args(if test { &["test", "--no-run"][..] } else { &["build"] });
+                cmd.arg("--message-format=json-render-diagnostics").args(cargo::selector(t))
+            }
         };
         let shown: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let mut child = spawn(&mut cmd, name)?;
         let (tx, output) = channel();
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let (told, answer) = channel();
-        let (out_tx, quiet) = (if buck { told } else { tx.clone() }, || ());
+        let out_tx = if quiet { told } else { tx.clone() };
         let reader = err.map(|e| read_lines(e, tx.clone(), wake.clone()));
-        let answers = out.map(|o| read_lines(o, out_tx, quiet));
+        let answers = out.map(|o| read_lines(o, out_tx, || ()));
         let root = ws.root.clone();
         thread::spawn(move || {
             for r in reader.into_iter().chain(answers) {
                 let _ = r.join();
             }
-            let command = if buck {
-                let last = answer.try_iter().filter_map(|o| match o {
-                    Output::Line(l) if !l.trim().is_empty() => Some(words(&l)),
-                    _ => None,
-                });
-                last.last()
+            let lines = answer.try_iter().filter_map(|o| match o {
+                Output::Line(l) if !l.trim().is_empty() => Some(l),
+                _ => None,
+            });
+            let command = if engine == Engine::Buck2 {
+                lines.last().map(|l| words(&l))
+            } else if engine == Engine::Cargo {
+                // Other programs of the package can be built along the way.
+                let made = |l: String| {
+                    let j = Json::parse(&l).ok()?;
+                    let from = Path::new(j.path("target/src_path").str()?);
+                    let test = *j.path("profile/test") == Json::Bool(true);
+                    let (root, for_tests) = wanted.as_ref()?;
+                    let ours = from.ends_with(root) && *for_tests == test;
+                    Some(vec![j.get("executable").str().filter(|_| ours)?.to_string()])
+                };
+                lines.filter_map(made).last()
             } else {
                 // Bazel only has files, and says which when asked.
                 let args = ["cquery", "-c", "dbg", "--output=files", &label];
@@ -242,7 +305,10 @@ pub fn location(ws: &Workspace, line: &str) -> Option<(PathBuf, u32, u32)> {
 }
 
 /// The target a line says has failed.
-pub fn failed_target(line: &str) -> Option<Label> {
+pub fn failed_target(ws: Option<&Workspace>, line: &str) -> Option<Label> {
+    if let Some(ws) = ws.filter(|ws| ws.engine == Engine::Cargo) {
+        return cargo::mentioned(ws, line).map(|t| t.label.clone());
+    }
     let rest = line.split_once("Action failed: ").or_else(|| line.split_once("✗ Fail: "))?.1;
     let raw = rest.split([' ', '(']).next()?;
     let none = Label { cell: String::new(), package: String::new(), name: String::new() };
@@ -266,7 +332,7 @@ mod tests {
         assert_eq!(plain("[1/2] linking"), "[1/2] linking");
         let w = words(r#"/a/b --x='it is' "q\"q" c\ d '' C:\e\f"#);
         assert_eq!(w, ["/a/b", "--x=it is", "q\"q", "c d", "", "C:\\e\\f"]);
-        let l = failed_target("Action failed: root//libs/a:a (cxx_compile a.c)").unwrap();
+        let l = failed_target(None, "Action failed: root//libs/a:a (cxx_compile a.c)").unwrap();
         assert_eq!(l.to_string(), "//libs/a:a");
     }
 }

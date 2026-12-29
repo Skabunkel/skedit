@@ -4,6 +4,7 @@
 //! without waiting for a daemon. The price: targets created by macros are
 //! invisible here.
 
+use crate::cargo;
 use crate::dirs;
 use crate::engine::{self, BuckConfig, Engine};
 use crate::glob;
@@ -154,8 +155,28 @@ impl Workspace {
         let (root, engine) = found.unwrap_or_else(|| {
             let bazel = Engine::Bazel.default_build_files();
             let is_bazel = bazel.iter().any(|f| dir.join(f).is_file());
-            (dir, if is_bazel { Engine::Bazel } else { Engine::Buck2 })
+            (dir.clone(), if is_bazel { Engine::Bazel } else { Engine::Buck2 })
         });
+        let ws = Workspace::read(root, engine, buildable, templates);
+        // Set up for buck2, but so far everything is with Cargo.
+        if ws.engine != Engine::Cargo
+            && ws.targets().next().is_none()
+            && let Some(root) = cargo::root(&dir)
+        {
+            let plain = Workspace::read(root, Engine::Cargo, true, ws.templates.clone());
+            if plain.targets().next().is_some() {
+                return plain;
+            }
+        }
+        ws
+    }
+
+    fn read(
+        root: PathBuf,
+        engine: Engine,
+        buildable: bool,
+        templates: Arc<Templates>,
+    ) -> Workspace {
         let mut ws = Workspace {
             root,
             engine,
@@ -184,6 +205,11 @@ impl Workspace {
         // Any folder can be opened, home folders included. Without a workspace
         // marker there is no reason to think all of it is one big project.
         let found = self.walk(if self.buildable { usize::MAX } else { 5000 });
+        if self.engine == Engine::Cargo {
+            (self.projects, self.known) = cargo::projects(self, &cargo::dirs_of(&found));
+            self.projects.sort_by(|a, b| a.dir.cmp(&b.dir));
+            return;
+        }
         self.projects = found.iter().filter_map(|(d, f)| self.read_project(d, f)).collect();
         self.projects.sort_by(|a, b| a.dir.cmp(&b.dir));
         let known: Vec<_> = self.registries().flat_map(|r| packages::listed(self, r)).collect();
@@ -192,19 +218,17 @@ impl Workspace {
 
     /// The places packages can come from here, used or not.
     pub fn registries(&self) -> impl Iterator<Item = &Packages> {
-        let all = self.templates.all.iter().filter_map(|t| t.packages.as_ref());
-        all.filter(|p| p.engine.is_none_or(|e| e == self.engine))
+        self.templates.all.iter().filter_map(|t| t.packages(self.engine))
     }
 
     /// Where a target of this kind gets its packages from.
     pub fn registry(&self, t: &Target) -> Option<&Packages> {
-        let ours = self.template(t)?.packages.as_ref()?;
-        self.registries().find(|r| std::ptr::eq(*r, ours))
+        self.template(t)?.packages(self.engine)
     }
 
     /// Where the packages in this project came from, if that is what it holds.
     pub fn packages_in(&self, p: &Project) -> Option<&Packages> {
-        self.templates.all.get(p.packages?)?.packages.as_ref()
+        self.templates.all.get(p.packages?)?.packages(self.engine)
     }
 
     /// Something only the packages themselves use. There can be hundreds.
@@ -221,6 +245,17 @@ impl Workspace {
     /// The targets people care about.
     pub fn shown(&self) -> impl Iterator<Item = (&Project, &Target)> {
         self.targets().filter(|(p, t)| !self.is_internal(p, t))
+    }
+
+    /// The files that say what is in here, to notice when they change.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = self.projects.iter().map(|p| p.build_file.clone()).collect();
+        if self.engine == Engine::Cargo {
+            all.extend([cargo::MANIFEST, "Cargo.lock"].map(|f| self.root.join(f)));
+            all.sort();
+            all.dedup();
+        }
+        all
     }
 
     /// Is there anything here skedit knows how to show as projects?
@@ -266,8 +301,11 @@ impl Workspace {
                 let rel = join(&rel, &name);
                 // A workspace inside this one minds its own business, unless it
                 // is one of our cells.
-                let foreign =
-                    || Engine::at(&path).is_some() && !self.cells.iter().any(|(_, p)| *p == rel);
+                let foreign = || match Engine::at(&path) {
+                    Some(Engine::Cargo) => self.engine == Engine::Cargo && cargo::is_root(&path),
+                    Some(_) => !self.cells.iter().any(|(_, p)| *p == rel),
+                    None => false,
+                };
                 if !self.skips(&name, &rel, &path) && !foreign() {
                     queue.push_back((rel, path));
                 }
@@ -339,10 +377,11 @@ impl Workspace {
             cell,
             package,
             build_file: build_file.into(),
-            packages: self.templates.all.iter().position(|t| {
-                let here = |p: &Packages| p.dir == dir && p.engine.is_none_or(|e| e == self.engine);
-                t.packages.as_ref().is_some_and(here)
-            }),
+            packages: self
+                .templates
+                .all
+                .iter()
+                .position(|t| t.packages(self.engine).is_some_and(|p| p.dir == dir)),
             targets: vec![],
             error: None,
         };
@@ -551,6 +590,9 @@ impl Workspace {
     /// The language of a file. The project it is in breaks ties: `.h` is C++ in
     /// a C++ project.
     pub fn language(&self, path: &Path) -> Option<&Language> {
+        if let Some(l) = self.templates.choice(path) {
+            return Some(l);
+        }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         self.owners(path)
             .iter()

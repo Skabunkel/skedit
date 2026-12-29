@@ -1,6 +1,7 @@
 //! An open file: its text, the cursor, and everything a keypress can do to it.
 
 use skedit_core::buffer::{Buffer, char_len};
+use skedit_core::findings::Edit;
 use skedit_core::highlight::{By, Class, Highlighter, Spans, State, Token};
 use skedit_core::lsp;
 use skedit_core::template::{Language, Templates};
@@ -907,6 +908,23 @@ impl Doc {
         self.step_done();
         let end = r.start + text.len() as u64;
         self.edit(r, text, (end, end));
+        self.step_done();
+    }
+
+    /// Makes several changes as one undo step. They are in order, and none of them
+    /// overlap.
+    pub fn apply(&mut self, edits: &[Edit]) {
+        self.step_done();
+        let mut at = self.cursor;
+        for e in edits.iter().rev() {
+            let (old, new) = (e.at.end - e.at.start, e.text.len() as u64);
+            if e.at.end <= at {
+                at = at - old + new;
+            } else if e.at.start < at {
+                at = e.at.start + new;
+            }
+            self.edit(e.at.clone(), &e.text, (at, at));
+        }
         self.step_done();
     }
 

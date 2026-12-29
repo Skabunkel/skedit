@@ -1,6 +1,7 @@
 //! Packages from elsewhere, with a shell script playing cargo and reindeer.
 #![cfg(unix)]
 
+use skedit_core::engine::Engine;
 use skedit_core::export;
 use skedit_core::info;
 use skedit_core::json::Json;
@@ -82,7 +83,7 @@ fn world() -> World {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates");
     t.load_dir(format!("{dir}/proj_templates").as_ref());
     let rust = t.all.iter_mut().find(|t| t.name == "rust").unwrap();
-    let p = rust.packages.as_mut().unwrap();
+    let p = rust.packages.iter_mut().find(|p| p.engine == Some(Engine::Buck2)).unwrap();
     let cmd = |args: &[&str]| {
         let tool = tool.display().to_string();
         ["sh", &tool].iter().chain(args).map(|s| s.to_string()).collect::<Vec<_>>()
@@ -96,9 +97,13 @@ fn world() -> World {
     p.metadata = cmd(&["metadata"]);
     p.sync = cmd(&["sync"]);
     let from = p.clone();
-    let (mut ws, _) =
-        ops::new_workspace(&root.join("ws"), Arc::new(t), Some(("apps/app", "rust:binary")))
-            .unwrap();
+    let (mut ws, _) = ops::new_workspace(
+        &root.join("ws"),
+        Engine::Buck2,
+        Arc::new(t),
+        Some(("apps/app", "rust:binary")),
+    )
+    .unwrap();
     ops::new_project(&ws, "libs/util", "rust:library", None, &[]).unwrap().apply().unwrap();
     ws.reload();
     World { root, ws, from }

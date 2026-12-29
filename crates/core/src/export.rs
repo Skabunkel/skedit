@@ -3,7 +3,9 @@
 //! clangd and rust-analyzer do not read build files. We do, so we write
 //! `compile_commands.json` and `rust-project.json` for them.
 
+use crate::cargo;
 use crate::dirs;
+use crate::engine::Engine;
 use crate::json::{Json, obj};
 use crate::ops::write_atomic;
 use crate::packages;
@@ -27,8 +29,20 @@ pub fn dir(ws: &Workspace) -> PathBuf {
     dirs::generated().join(format!("{name}-{hash:016x}"))
 }
 
+/// The description of a workspace that servers get to read. Cargo has its own.
+pub fn project_file(ws: &Workspace, lang: &Language) -> PathBuf {
+    match lang.lsp_project.as_deref() {
+        Some("compile_commands") => dir(ws).join("compile_commands.json"),
+        Some("rust-project") if ws.engine == Engine::Cargo => ws.root.join(cargo::MANIFEST),
+        _ => dir(ws).join("rust-project.json"),
+    }
+}
+
 /// Writes what `lang` asks for. Returns whether anything changed.
 pub fn write(ws: &Workspace, lang: &Language) -> io::Result<bool> {
+    if ws.engine == Engine::Cargo && lang.lsp_project.as_deref() == Some("rust-project") {
+        return Ok(false);
+    }
     let (name, json) = match lang.lsp_project.as_deref() {
         Some("compile_commands") => ("compile_commands.json", compile_commands(ws)),
         Some("rust-project") => ("rust-project.json", rust_project(ws)),

@@ -2,6 +2,7 @@
 
 use crate::app::{Act, App, Built, View};
 use crate::commands::Cmd;
+use crate::debug::How;
 use crate::dialogs::Dialog;
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -9,6 +10,7 @@ use crate::tree::{Mark, Row};
 use crate::widgets::{self, MenuItem, item, menu_line};
 use eframe::egui::Ui;
 use skedit_core::build::Verb;
+use skedit_core::engine::Engine;
 use skedit_core::packages::{self, Change};
 use skedit_core::template::{Kind, Packages};
 use skedit_core::workspace::{Label, Project, Target, Workspace, join, main_target};
@@ -194,7 +196,10 @@ impl Builder<'_> {
         let all: Vec<&Label> = packages::list(self.ws, from).collect();
         let row = Row::new(key, depth, &from.name, Node::Registry(p.dir.clone()));
         let mut row = row.icon(icons::BOXES, theme::TEXT3).note(plural(all.len(), &from.label));
-        row.tip = format!("Listed in {}/{}", p.dir, from.manifest);
+        row.tip = match self.ws.engine {
+            Engine::Cargo => format!("Listed in the {} of each project", from.manifest),
+            _ => format!("Listed in {}/{}", p.dir, from.manifest),
+        };
         row.bold = true;
         if let Some(e) = &p.error {
             row.mark = Mark::Alert;
@@ -421,12 +426,15 @@ pub fn target_menu(ui: &mut Ui, app: &App, l: &Label, acts: &mut Vec<Act>) {
     if item(ui, MenuItem::new(icons::HAMMER, "Build").key(build)) {
         acts.push(Act::Build(Verb::Build, vec![l.clone()]));
     }
-    if t.kind == Kind::Test && item(ui, MenuItem::new(icons::FLASK, "Test").key(test)) {
+    let cargo = app.ws.as_ref().is_some_and(|ws| ws.engine == Engine::Cargo);
+    if (t.kind == Kind::Test || cargo) && item(ui, MenuItem::new(icons::FLASK, "Test").key(test)) {
         acts.push(Act::Build(Verb::Test, vec![l.clone()]));
     }
     menu_line(ui);
     if t.kind == Kind::Binary {
         crate::debug::run_items(ui, l, acts);
+    } else if cargo && item(ui, MenuItem::new(icons::BUG, "Debug the tests")) {
+        acts.push(Act::Launch(How::Debug, l.clone()));
     }
     if t.rule.is_some() {
         if item(ui, MenuItem::new(icons::FILE_PLUS, "Add new file…")) {
@@ -519,10 +527,12 @@ fn menu(ui: &mut Ui, app: &App, node: &Node, acts: &mut Vec<Act>) {
             }
             menu_line(ui);
             if item(ui, MenuItem::new(icons::FILE_TEXT, &format!("Edit {}", from.manifest))) {
-                acts.push(Act::Open(ws.root.join(dir).join(&from.manifest)));
+                let list = ws.root.join(dir).join(&from.manifest);
+                let top = ws.root.join(&from.manifest);
+                acts.push(Act::Open(if list.exists() { list } else { top }));
             }
             let text = MenuItem::new(icons::BOXES, "Write the build file again");
-            if item(ui, text.enabled(!app.busy())) {
+            if !from.sync.is_empty() && item(ui, text.enabled(!app.busy())) {
                 acts.push(change(Change::Sync));
             }
         }
@@ -626,7 +636,7 @@ pub fn show(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
             ui.label(if engine {
                 "No projects yet."
             } else {
-                "This folder is not a buck2 or Bazel workspace."
+                "This folder is not a buck2, Bazel or Cargo workspace."
             });
             ui.add_space(6.0);
             let (text, cmd) = match engine {

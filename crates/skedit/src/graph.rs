@@ -14,6 +14,7 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use skedit_core::build::Verb;
+use skedit_core::engine::Engine;
 use skedit_core::graph::Graph;
 use skedit_core::template::Kind;
 use skedit_core::workspace::Label;
@@ -180,6 +181,7 @@ pub fn inspector(ui: &mut Ui, app: &App, acts: &mut Vec<Act>) {
             let more = match t.kind {
                 Kind::Binary => Some(("Run", Verb::Run)),
                 Kind::Test => Some(("Test", Verb::Test)),
+                _ if ws.engine == Engine::Cargo => Some(("Test", Verb::Test)),
                 _ => None,
             };
             if let Some((text, verb)) = more

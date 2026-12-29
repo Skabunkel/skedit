@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const PAGE: u64 = 64 * 1024;
@@ -199,7 +200,24 @@ pub struct Buffer {
     /// Goes up with every change.
     pub revision: u64,
     crlf: bool,
+    /// Which buffer this is. Reading a file again makes a new one.
+    id: u64,
+    changes: Vec<Change>,
+    /// Changes so old that nobody needs them.
+    forgotten: u64,
+    saved_clock: u64,
 }
+
+/// What happened to the text, for whoever keeps places in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub at: u64,
+    pub removed: u64,
+    pub added: u64,
+}
+
+const MOST_CHANGES: usize = 100_000;
+static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub enum Search {
     Found(Range<u64>),
@@ -296,6 +314,10 @@ impl Buffer {
             saved_id: 0,
             revision: 0,
             crlf: false,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            changes: vec![],
+            forgotten: 0,
+            saved_clock: 0,
         };
         b.reset_pieces();
         let head = b.read(0..b.len().min(PAGE));
@@ -502,7 +524,28 @@ impl Buffer {
         start.map_or(at, |j| from + j as u64)
     }
 
+    /// Which text this is: a number for the buffer, and one that goes up with
+    /// every change.
+    pub fn clock(&self) -> (u64, u64) {
+        (self.id, self.forgotten + self.changes.len() as u64)
+    }
+
+    /// What the clock was when the file was read or written.
+    pub fn saved_clock(&self) -> u64 {
+        self.saved_clock
+    }
+
+    /// All changes since then. None when that was too long ago.
+    pub fn since(&self, clock: u64) -> Option<&[Change]> {
+        self.changes.get(clock.checked_sub(self.forgotten)? as usize..)
+    }
+
     fn splice(&mut self, at: u64, len: u64, new: &[Piece]) -> Vec<Piece> {
+        if self.changes.len() >= MOST_CHANGES {
+            self.changes.drain(..MOST_CHANGES / 2);
+            self.forgotten += MOST_CHANGES as u64 / 2;
+        }
+        self.changes.push(Change { at, removed: len, added: total(new) });
         let mut out: Vec<Piece> = Vec::with_capacity(self.pieces.len() + new.len() + 1);
         let mut removed = Vec::new();
         let end = at + len;
@@ -637,6 +680,7 @@ impl Buffer {
             let _ = fs::remove_file(&tmp);
         } else {
             self.saved_id = self.state_id();
+            self.saved_clock = self.clock().1;
         }
         result
     }

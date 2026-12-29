@@ -1,4 +1,4 @@
-# Rust, built with buck2 or Bazel (rules_rust uses the same rule names).
+# Rust, built with buck2, Bazel (rules_rust uses the same rule names) or Cargo.
 
 template(
     name = "rust",
@@ -13,10 +13,10 @@ language(
     lsp = ["rust-analyzer"],
     lsp_install = "rustup component add rust-analyzer",
     # skedit writes rust-project.json from the build files, so rust-analyzer
-    # works without a Cargo.toml.
+    # works without a Cargo.toml. With Cargo, `{{project}}` is the Cargo.toml.
     lsp_project = "rust-project",
     lsp_options = {
-        "linkedProjects": ["{{generated}}/rust-project.json"],
+        "linkedProjects": ["{{project}}"],
         "checkOnSave": False,
     },
     formatter = ["rustfmt", "--edition", "2024"],
@@ -38,6 +38,29 @@ language(
         ],
     ],
     stop_in = ["std::panicking::rust_panic", "rust_panic"],
+)
+
+# Runs after saving. With buck2, clippy is an output of every Rust target.
+checker(
+    name = "clippy",
+    language = "Rust",
+    engine = "buck2",
+    build = "{{target}}[clippy.json]",
+    format = "rustc",
+    ignore = {"text": "#[allow({{code}})]", "place": "definition"},
+)
+
+checker(
+    name = "clippy",
+    language = "Rust",
+    engine = "cargo",
+    command = [
+        "cargo", "clippy", "--quiet", "--all-targets", "--message-format=json",
+        "--manifest-path", "{{project}}/Cargo.toml",
+    ],
+    format = "rustc",
+    ignore = {"text": "#[allow({{code}})]", "place": "definition"},
+    install = "rustup component add clippy",
 )
 
 category(
@@ -83,11 +106,62 @@ rule(
     dirs = {"module": "tests"},
 )
 
+# What skedit finds in a Cargo.toml goes by these names.
+rule(call = "cargo_library", kind = "library", files = {"module": "srcs"}, engine = "cargo")
+
+rule(call = "cargo_binary", kind = "binary", files = {"module": "srcs"}, engine = "cargo")
+
+rule(
+    call = "cargo_test",
+    kind = "test",
+    files = {"module": "srcs"},
+    dirs = {"module": "tests"},
+    engine = "cargo",
+)
+
+rule(
+    call = "cargo_example",
+    kind = "binary",
+    files = {"module": "srcs"},
+    dirs = {"module": "examples"},
+    engine = "cargo",
+)
+
+rule(
+    call = "cargo_bench",
+    kind = "other",
+    files = {"module": "srcs"},
+    dirs = {"module": "benches"},
+    engine = "cargo",
+)
+
 project(
     name = "binary",
     label = "Rust program",
     files = "projects/binary",
     engine = "buck2",
+)
+
+project(
+    name = "binary",
+    label = "Rust program",
+    files = "projects/cargo-binary",
+    engine = "cargo",
+)
+
+project(
+    name = "library",
+    label = "Rust library",
+    files = "projects/cargo-library",
+    engine = "cargo",
+)
+
+project(
+    name = "test",
+    label = "Rust test",
+    files = "projects/cargo-test",
+    suffix = "-test",
+    engine = "cargo",
 )
 
 project(
@@ -134,4 +208,30 @@ packages(
         # Not the one on crates.io, that is something else.
         "reindeer": "cargo install --locked --git https://github.com/facebookincubator/reindeer reindeer",
     },
+)
+
+# Cargo keeps a list in every project, and builds what is on it by itself. The
+# folder is not a real one, only the name that these go by.
+packages(
+    name = "crates.io",
+    label = "crate",
+    dir = "crates.io",
+    manifest = "Cargo.toml",
+    engine = "cargo",
+    search = ["cargo", "search", "--limit", "20", "{{text}}"],
+    info = ["cargo", "info", "--verbose", "--color=never", "{{package}}"],
+    described_in = [
+        "$CARGO_HOME/registry/src/*/{{name}}-{{version}}/Cargo.toml.orig",
+        "~/.cargo/registry/src/*/{{name}}-{{version}}/Cargo.toml.orig",
+    ],
+    add = [
+        "cargo",
+        "add",
+        "{{package}}",
+        "--{{sort}}",
+        "--{{defaults}}-features",
+        "--features={{features}}",
+    ],
+    update = ["cargo", "update"],
+    install = {"cargo": "https://rustup.rs"},
 )

@@ -3,6 +3,7 @@
 use crate::app::{Act, App};
 use crate::debug::How;
 use crate::icons::{self, Icon};
+use crate::languages::Languages;
 use crate::palette::fuzzy;
 use crate::projects::kind_icon;
 use crate::theme;
@@ -16,7 +17,7 @@ use skedit_core::info::{self, Feature, Info, Link};
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change, Found, Known};
 use skedit_core::recent::{self, Recent};
-use skedit_core::template::{self, Kind, Packages, Template, Updated};
+use skedit_core::template::{self, Kind, Packages};
 use skedit_core::workspace::{Label, Workspace, has_ext, join};
 use skedit_core::{dirs, engine::Engine};
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ pub enum Dialog {
         filter: String,
         selected: usize,
     },
-    AddTemplate(Box<AddTemplate>),
+    Languages(Box<Languages>),
     AddDep {
         from: Label,
         picked: Vec<Label>,
@@ -338,6 +339,7 @@ pub struct NewWorkspace {
     place: String,
     spec: String,
     first: String,
+    engine: Engine,
     error: String,
 }
 
@@ -347,19 +349,6 @@ pub struct Browser {
     /// Folders in `dir`, and whether they are workspaces.
     entries: Vec<(String, bool)>,
     selected: Option<usize>,
-}
-
-pub struct AddTemplate {
-    source: String,
-    working: Option<Receiver<Result<template::Added, String>>>,
-    updating: Option<(Template, Receiver<Result<Updated, String>>)>,
-    /// An update that runs these programs, for this version.
-    asks: Option<(Template, Vec<String>, String)>,
-    added: Option<template::Added>,
-    error: String,
-    note: String,
-    /// Waiting for a second click on "Remove".
-    sure: Option<PathBuf>,
 }
 
 pub struct AddPackage {
@@ -575,6 +564,7 @@ impl Dialog {
             place: dirs::shorten(&near.unwrap_or_else(home)),
             spec: Dialog::some_project(app),
             first: String::new(),
+            engine: ops::usual_engine(),
             error: String::new(),
         };
         // An open folder without a workspace is what this is most likely about.
@@ -596,19 +586,6 @@ impl Dialog {
         let mut all = recent::list();
         all.retain(|r| Some(&r.path) != app.folder.as_ref());
         Dialog::Recent { all, filter: String::new(), selected: 0 }
-    }
-
-    pub fn add_template() -> Dialog {
-        Dialog::AddTemplate(Box::new(AddTemplate {
-            source: String::new(),
-            working: None,
-            updating: None,
-            asks: None,
-            added: None,
-            error: String::new(),
-            note: String::new(),
-            sure: None,
-        }))
     }
 
     pub fn add_dep(from: Label) -> Dialog {
@@ -706,11 +683,13 @@ impl Dialog {
             Dialog::NewProject(_) => {
                 s("New project", "A folder with a build file, made from a template")
             }
-            Dialog::NewWorkspace(_) => s("New workspace", "A folder buck2 can build things in"),
+            Dialog::NewWorkspace(_) => {
+                s("New workspace", "A folder for projects that belong together")
+            }
             Dialog::OpenFolder(_) => s("Open folder", ""),
             Dialog::Recent { .. } => s("Recent workspaces", ""),
-            Dialog::AddTemplate(_) => {
-                s("Templates", "From a folder, a git address, or github:someone/something")
+            Dialog::Languages(_) => {
+                s("Languages", "Yours, and what others share. Search, or give an address")
             }
             Dialog::AddDep { from, .. } => {
                 ("Add dependency".into(), format!("What does {from} need?"))
@@ -895,7 +874,7 @@ impl Dialog {
                 }
                 true
             }
-            Dialog::AddTemplate(t) => t.ui(ui, app, acts),
+            Dialog::Languages(t) => t.ui(ui, app, acts),
             Dialog::AddDep { from, picked, filter } => {
                 field(ui, "filter", filter, "Filter", true);
                 ui.add_space(2.0);
@@ -1330,7 +1309,9 @@ impl AddPackage {
                     let text = t.label.to_string();
                     ui.selectable_value(&mut self.to, Some(t.label.clone()), text);
                 }
-                ui.selectable_value(&mut self.to, None, "Nothing yet");
+                if ws.engine != Engine::Cargo {
+                    ui.selectable_value(&mut self.to, None, "Nothing yet");
+                }
             },
         );
         ui.add_space(4.0);
@@ -1806,8 +1787,22 @@ impl NewWorkspace {
         field(ui, "name", &mut self.name, "my-workspace", true);
         label(ui, "Where");
         field(ui, "place", &mut self.place, "~", false);
+        label(ui, "Built by");
+        ui.horizontal(|ui| {
+            for (e, text) in [(Engine::Buck2, "buck2"), (Engine::Cargo, "Cargo, only for Rust")] {
+                let missing = if e.is_installed() { "" } else { " (not installed)" };
+                ui.radio_value(&mut self.engine, e, format!("{text}{missing}"));
+            }
+        });
+        // What the other one offers is no good here.
+        if !self.spec.is_empty() && app.templates.project(&self.spec, self.engine).is_err() {
+            let mut all =
+                app.templates.all.iter().flat_map(|t| t.projects.iter().map(move |p| (t, p)));
+            let hit = all.find(|(_, p)| p.engine.is_none_or(|e| e == self.engine));
+            self.spec = hit.map(|(t, p)| format!("{}:{}", t.name, p.name)).unwrap_or_default();
+        }
         label(ui, "Start with");
-        pick_project(ui, &app.templates, Engine::Buck2, &mut self.spec, true);
+        pick_project(ui, &app.templates, self.engine, &mut self.spec, true);
         let root = dirs::expand(self.place.trim()).join(self.name.trim());
         let usual = ops::first_project(Path::new(self.name.trim()));
         if !self.spec.is_empty() {
@@ -1825,7 +1820,7 @@ impl NewWorkspace {
         let (go, cancel) = buttons(ui, "Create", ready);
         if go {
             let project = Some((first, self.spec.as_str())).filter(|(_, s)| !s.is_empty());
-            match ops::new_workspace(&root, app.templates.clone(), project) {
+            match ops::new_workspace(&root, self.engine, app.templates.clone(), project) {
                 Ok((ws, plan)) => {
                     app.open_folder(&ws.root);
                     app.say(format!("Workspace ready in {}", dirs::shorten(&ws.root)));
@@ -1841,212 +1836,13 @@ impl NewWorkspace {
     }
 }
 
-impl AddTemplate {
-    /// Fetching can take a while, so that is for another thread.
-    fn update(&mut self, ctx: &Context, t: &Template, agreed: Option<String>) {
-        if self.updating.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        let (ctx, old) = (ctx.clone(), t.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(template::update(&old, agreed.as_deref()));
-            ctx.request_repaint();
-        });
-        self.updating = Some((t.clone(), rx));
-        self.note = format!("Updating {}", t.name);
-        self.error.clear();
-    }
-
-    fn commands(ui: &mut Ui, t: &Template) {
-        let all = t.commands();
-        if all.is_empty() {
-            ui.label("It runs no programs.");
-            return;
-        }
-        ui.label("It runs these programs when you open or format its files:");
-        for c in all {
-            ui.label(RichText::new(format!("    {c}")).font(theme::mono(12.0)).color(theme::AMBER));
-        }
-    }
-
-    fn ui(&mut self, ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) -> bool {
-        if let Some(a) = &self.added {
-            ui.label(
-                RichText::new(format!("{} is here", a.template.name))
-                    .font(theme::bold(14.0))
-                    .color(theme::TEXT),
-            );
-            ui.label(&a.template.description);
-            ui.add_space(6.0);
-            AddTemplate::commands(ui, &a.template);
-            for w in &a.template.warnings {
-                ui.label(RichText::new(w).color(theme::AMBER));
-            }
-            ui.add_space(12.0);
-            let mut done = None;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary(ui, None, "Use it", true).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(Button::new("Remove it again").min_size(vec2(76.0, 30.0))).clicked() {
-                    done = Some(false);
-                }
-            });
-            if let Some(keep) = done {
-                if !keep && let Err(e) = fs::remove_dir_all(&a.dir) {
-                    app.fail(e.to_string());
-                }
-                self.added = None;
-                self.source.clear();
-                app.reload_templates();
-            }
-            return true;
-        }
-        let done = self.updating.as_ref().and_then(|(t, w)| Some((t.clone(), w.try_recv().ok()?)));
-        if let Some((t, r)) = done {
-            self.updating = None;
-            self.note.clear();
-            match r {
-                Ok(Updated::Done(n)) => self.note = n,
-                Ok(Updated::Asks { commands, version }) => {
-                    self.asks = Some((t, commands, version));
-                }
-                Err(e) => self.error = e,
-            }
-            app.reload_templates();
-        }
-        if let Some((t, commands, version)) = &self.asks {
-            ui.label(
-                RichText::new(format!("The new {} wants to run more", t.name))
-                    .font(theme::bold(14.0))
-                    .color(theme::TEXT),
-            );
-            ui.add_space(6.0);
-            ui.label("It has these programs, and the one you have does not:");
-            for c in commands {
-                let text = RichText::new(format!("    {c}"));
-                ui.add(Text::new(text.font(theme::mono(12.0)).color(theme::AMBER)).wrap());
-            }
-            ui.add_space(12.0);
-            let mut answer = None;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary(ui, None, "Update", true).clicked() {
-                    answer = Some(true);
-                }
-                if ui.add(Button::new("Keep mine").min_size(vec2(76.0, 30.0))).clicked() {
-                    answer = Some(false);
-                }
-            });
-            if let Some(yes) = answer {
-                let (t, version) = (t.clone(), version.clone());
-                self.asks = None;
-                if yes {
-                    self.update(ui.ctx(), &t, Some(version));
-                }
-            }
-            return true;
-        }
-        if let Some(r) = self.working.as_ref().and_then(|w| w.try_recv().ok()) {
-            self.working = None;
-            match r {
-                Ok(a) => self.added = Some(a),
-                Err(e) => self.error = e,
-            }
-        }
-        let busy = self.working.is_some();
-        ui.horizontal(|ui| {
-            let id = ui.scope_id().with("source");
-            let r = ui.add_enabled(
-                !busy,
-                TextEdit::singleline(&mut self.source)
-                    .id(id)
-                    .hint_text("github:someone/something")
-                    .margin(Margin::symmetric(10, 7))
-                    .desired_width(ui.available_width() - 90.0),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let text = if busy { "Fetching" } else { "Add" };
-            let ready = !busy && !self.source.trim().is_empty();
-            if widgets::primary(ui, None, text, ready).clicked() || (enter && ready) {
-                let (tx, rx) = channel();
-                let (source, ctx) = (self.source.trim().to_string(), ui.ctx().clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(template::add(&source));
-                    ctx.request_repaint();
-                });
-                self.working = Some(rx);
-                self.error.clear();
-            }
-        });
-        for (text, color) in [(&self.error, theme::RED), (&self.note, theme::TEXT3)] {
-            if !text.is_empty() {
-                ui.add(Text::new(RichText::new(text).color(color)).wrap());
-            }
-        }
-        ui.add_space(8.0);
-        let mut close = false;
-        ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-            for t in &app.templates.clone().all {
-                Frame::new()
-                    .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(12, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(
-                                    RichText::new(&t.name)
-                                        .font(theme::bold(13.5))
-                                        .color(theme::TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(&t.description).size(12.0).color(theme::TEXT3),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let sure = self.sure.as_ref() == Some(&t.dir);
-                                if ui.button(if sure { "Really?" } else { "Remove" }).clicked() {
-                                    if sure {
-                                        if let Err(e) = fs::remove_dir_all(&t.dir) {
-                                            self.error = e.to_string();
-                                        }
-                                        app.reload_templates();
-                                    } else {
-                                        self.sure = Some(t.dir.clone());
-                                    }
-                                }
-                                if t.dir.join(".git").exists() && ui.button("Update").clicked() {
-                                    self.update(ui.ctx(), t, None);
-                                }
-                                if ui.button("Edit").clicked() {
-                                    // People who fix colours want this one too.
-                                    if let [l] = &t.languages[..]
-                                        && let Some(s) = &l.syntax_file
-                                    {
-                                        acts.push(Act::Open(t.dir.join(s)));
-                                    }
-                                    acts.push(Act::Open(t.dir.join(template::MANIFEST)));
-                                    close = true;
-                                }
-                            });
-                        });
-                    });
-            }
-        });
-        !close
-    }
-}
-
 pub fn show(ctx: &Context, app: &mut App, acts: &mut Vec<Act>) {
     let Some(mut d) = app.dialog.take() else { return };
     let (title, sub) = d.title();
     let width: f32 = match &d {
         Dialog::NewProject(_) | Dialog::NewWorkspace(_) => 680.0,
         Dialog::AddPackage(a) if a.missing.is_none() && !a.from.info.is_empty() => 920.0,
+        Dialog::Languages(_) => 620.0,
         Dialog::Unsaved { .. } | Dialog::Conflict { .. } | Dialog::EndProgram { .. } => 440.0,
         Dialog::DebugInfo { .. } | Dialog::Condition { .. } => 440.0,
         _ => 540.0,

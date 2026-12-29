@@ -3,17 +3,17 @@
 use crate::app::{Act, App, Hover, View};
 use crate::commands::{self, Cmd, MENUS};
 use crate::dialogs;
-use crate::editor::{self, Look, PopupKey};
+use crate::editor::{self, Look, Mark, PopupKey};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets::{self, MenuItem, item, menu_line};
-use crate::{debug, files, graph, panel, perf, projects};
+use crate::{checks, debug, files, graph, panel, perf, projects};
 use eframe::egui::{
     self, Align, Align2, Area, CentralPanel, Context, CursorIcon, Frame, Id, Key, Layout, Margin,
     MenuBar, Order, Panel, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke,
     TextEdit, Ui, ViewportCommand, pos2, vec2,
 };
-use skedit_core::lsp::Severity;
+use skedit_core::engine::Engine;
 use skedit_core::{dirs, recent};
 use std::time::Duration;
 
@@ -224,16 +224,20 @@ impl App {
             (format!("Run  {}", key(Cmd::RunProject)), format!("Test  {}", key(Cmd::TestProject)));
         let bug = format!("Debug  {}", key(Cmd::DebugProject));
         let stop = format!("Stop  {}", key(Cmd::StopBuild));
-        if kind == Some(skedit_core::template::Kind::Test) {
-            if widgets::icon_button(ui, icons::FLASK, &test).clicked() {
-                acts.push(Act::Cmd(Cmd::TestProject));
-            }
-        } else if self.debugging() {
+        let cargo = self.ws.as_ref().is_some_and(|ws| ws.engine == Engine::Cargo);
+        if self.debugging() {
             // Five of them, in the order they have everywhere.
             let size = vec2(5.0 * 28.0, 28.0);
             ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                 debug::controls(ui, self, acts);
             });
+        } else if kind == Some(skedit_core::template::Kind::Test) {
+            if cargo && widgets::icon_button(ui, icons::BUG, &bug).clicked() {
+                acts.push(Act::Cmd(Cmd::DebugProject));
+            }
+            if widgets::icon_button(ui, icons::FLASK, &test).clicked() {
+                acts.push(Act::Cmd(Cmd::TestProject));
+            }
         } else {
             if widgets::icon_button(ui, icons::BUG, &bug).clicked() {
                 acts.push(Act::Cmd(Cmd::DebugProject));
@@ -295,6 +299,8 @@ impl App {
                 .debug
                 .as_ref()
                 .is_some_and(|d| d.session.state == skedit_core::dap::State::Running),
+            QuickFix => doc.is_some_and(|d| d.path.is_some()),
+            CheckAll => self.ws.as_ref().is_some_and(|w| w.buildable),
             ToggleBreakpoint => doc.is_some_and(|d| d.path.is_some()),
             ShowPerformance => self.running.perf.is_some(),
             BuildProject | BuildAll | TestProject | TestAll | RunProject | DebugProject
@@ -381,15 +387,18 @@ impl App {
                 let n = ws.targets().filter(|(p, _)| p.packages.is_none()).count();
                 ui.label(text(format!("{} · {}", ws.engine.name(), projects::plural(n, "target"))));
             }
-            if let Some(d) = self.docs.get(self.active) {
-                let (_, problems) = self.servers.problems_in(d.path.as_ref());
-                let count = |s| problems.iter().filter(|p| p.severity == s).count();
-                let (e, w) = (count(Severity::Error), count(Severity::Warning));
-                for (n, what, color) in [(e, "error", theme::RED), (w, "warning", theme::AMBER)] {
-                    if n > 0 {
-                        ui.label(text(projects::plural(n, what)).color(color));
+            let (e, w) = self.checks.count();
+            for (n, what, color) in [(e, "error", theme::RED), (w, "warning", theme::AMBER)] {
+                if n > 0 {
+                    let label = egui::Label::new(text(projects::plural(n, what)).color(color));
+                    let r = ui.add(label.sense(Sense::click())).on_hover_text("Show them");
+                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        acts.push(Act::Cmd(Cmd::ShowProblems));
                     }
                 }
+            }
+            if self.checks.is_busy() {
+                ui.label(text("checking…".into()));
             }
             if let Some(m) = self.message.as_ref().filter(|m| !m.error && m.since.elapsed() < Duration::from_secs(8)) {
                 let line = m.text.lines().next().unwrap_or("");
@@ -412,7 +421,30 @@ impl App {
                     ui.label(text(format!("{n} selected")));
                 }
                 let name = d.language.as_ref().map_or("Plain text", |l| &l.name).to_string();
-                ui.label(text(name));
+                let r = ui.add(egui::Label::new(text(name)).sense(Sense::click()));
+                let r = r.on_hover_cursor(CursorIcon::PointingHand);
+                egui::Popup::menu(&r).show(|ui| {
+                    if let Some(p) = &d.path {
+                        let now = d.language.as_ref().map(|l| &l.name);
+                        for (t, l) in self.templates.languages(p) {
+                            let on = now == Some(&l.name);
+                            let icon = if on { icons::CHECK } else { icons::FILE };
+                            let what = format!("{} from {}", l.name, t.name);
+                            if item(ui, MenuItem::new(icon, &what)) {
+                                acts.push(Act::Choose(p.clone(), t.name.clone()));
+                            }
+                        }
+                        if let Some(like) = self.templates.like(p) {
+                            let what = format!("Find {like} on GitHub");
+                            if item(ui, MenuItem::new(icons::SEARCH, &what)) {
+                                acts.push(Act::FindLanguage(like.trim_start_matches('.').into()));
+                            }
+                        }
+                    }
+                    if item(ui, MenuItem::new(icons::PACKAGE, "All languages…")) {
+                        acts.push(Act::Cmd(Cmd::Languages));
+                    }
+                });
                 if d.buffer.newline() == "\r\n" {
                     ui.label(text("CRLF".into()));
                 }
@@ -729,10 +761,14 @@ impl App {
         let can =
             [Cmd::GoToDefinition, Cmd::FormatDocument, Cmd::ToggleComment].map(|c| self.can(c));
         let Some(d) = self.docs.get_mut(self.active) else { return };
-        let (utf8, problems) = self.servers.problems_in(d.path.as_ref());
-        // Positions were worked out for older text. Better no marks than wrong ones.
-        let problems: Vec<_> =
-            if d.sent == Some(d.buffer.revision) { problems.to_vec() } else { vec![] };
+        let found = d.path.iter().flat_map(|p| self.checks.of(p));
+        let marks: Vec<Mark> = found
+            .map(|f| Mark {
+                at: f.at.clone(),
+                lines: f.line..=d.buffer.line_of(f.at.end).max(f.line),
+                severity: f.severity,
+            })
+            .collect();
         let breaks = d.path.as_ref().and_then(|p| self.running.breakpoints.get(p));
         let session = self.running.debug.as_ref().map(|r| &r.session).filter(|s| !s.ended());
         let breaks = breaks.into_iter().flatten().map(|b| {
@@ -746,10 +782,10 @@ impl App {
             breaks: &breaks,
             here,
             font_size: self.settings.font_size,
-            problems: &problems,
-            utf8,
+            marks: &marks,
             needle: self.find.open.then_some((self.find.needle.as_str(), !self.find.exact_case)),
-            popup: self.completing.as_ref().is_some_and(|c| !c.shown.is_empty()),
+            popup: self.fixing.is_some()
+                || self.completing.as_ref().is_some_and(|c| !c.shown.is_empty()),
         };
         let path = d.path.clone();
         let selected = d.has_selection();
@@ -780,6 +816,9 @@ impl App {
                 send(ui, ViewportCommand::RequestPaste);
             }
             menu_line(ui);
+            if entry(ui, Cmd::QuickFix, path.is_some()) {
+                acts.push(Act::Cmd(Cmd::QuickFix));
+            }
             if entry(ui, Cmd::FormatDocument, can[1]) {
                 acts.push(Act::Cmd(Cmd::FormatDocument));
             }
@@ -809,8 +848,9 @@ impl App {
         if let Some(at) = out.jump {
             self.definition_at(at);
         }
+        self.fixes(ui, &out);
         self.completions(ui, &out);
-        self.hovering(ui, &out, &problems, utf8);
+        self.hovering(ui, &out);
         if out.response.has_focus()
             && self.find.open
             && self.completing.is_none()
@@ -820,8 +860,36 @@ impl App {
         }
     }
 
-    fn completions(&mut self, ui: &Ui, out: &editor::Out) {
+    /// The list that Alt+Enter opens.
+    fn fixes(&mut self, ui: &Ui, out: &editor::Out) {
+        let Some(f) = &mut self.fixing else { return };
+        let d = self.docs.get(self.active);
+        let same = d.is_some_and(|d| f.at == (self.active, d.cursor, d.buffer.clock()));
+        let n = f.offers.len();
         match out.popup_key {
+            _ if !same || out.scrolled || out.response.lost_focus() => self.fixing = None,
+            Some(PopupKey::Accept) => {
+                let n = f.selected;
+                self.accept_fix(n);
+            }
+            Some(PopupKey::Close) => self.fixing = None,
+            Some(PopupKey::Down) => f.selected = (f.selected + 1) % n,
+            Some(PopupKey::Up) => f.selected = (f.selected + n - 1) % n,
+            None => {}
+        }
+        let Some(f) = &self.fixing else { return };
+        let rows: Vec<(&str, &str)> =
+            f.offers.iter().map(|o| (o.text.as_str(), o.note.as_str())).collect();
+        let at = out.cursor + vec2(-12.0, 3.0);
+        let size = self.settings.font_size;
+        if let Some(n) = popup_list(ui, "fixes", at, size, &rows, f.selected, 560.0) {
+            self.accept_fix(n);
+            self.focus_editor = true;
+        }
+    }
+
+    fn completions(&mut self, ui: &Ui, out: &editor::Out) {
+        match out.popup_key.filter(|_| self.fixing.is_none()) {
             Some(PopupKey::Accept) => self.accept_completion(),
             Some(PopupKey::Close) => self.completing = None,
             Some(k) => {
@@ -872,76 +940,15 @@ impl App {
         }
         let Some(c) = self.completing.as_mut().filter(|c| !c.shown.is_empty()) else { return };
 
-        let row_h = 24.0;
-        let rows = c.shown.len().min(10);
-        let width = 420.0;
-        let screen = ui.ctx().content_rect();
-        let height = rows as f32 * row_h + 8.0;
         let word_w = (word.end - word.start) as f32 * self.settings.font_size * 0.6;
-        let mut at = out.cursor + vec2(-word_w - 28.0, 3.0);
-        if at.y + height > screen.bottom() {
-            at.y = out.cursor.y - height - self.settings.font_size * 1.8;
-        }
-        at.x = at.x.clamp(screen.left(), (screen.right() - width).max(screen.left()));
-        let mut picked = None;
-        Area::new(Id::unique("completions")).order(Order::Foreground).fixed_pos(at).show(
-            ui.ctx(),
-            |ui| {
-                Frame::new()
-                    .fill(theme::RAISED)
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
-                    .corner_radius(8)
-                    .inner_margin(4)
-                    .show(ui, |ui| {
-                        ui.set_width(width - 8.0);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        // Keep the chosen one on screen without a scroll bar to manage.
-                        let first = (c.selected + 1).saturating_sub(rows);
-                        for n in first..(first + rows).min(c.shown.len()) {
-                            let i = &c.items[c.shown[n]];
-                            let (rect, r) =
-                                ui.allocate_exact_size(vec2(width - 8.0, row_h), Sense::click());
-                            if n == c.selected {
-                                ui.painter().rect_filled(rect, 5, theme::CORAL_DIM);
-                            } else if r.hovered() {
-                                ui.painter().rect_filled(rect, 5, theme::HOVER);
-                            }
-                            let mid = rect.center().y;
-                            let label = widgets::fit(
-                                ui,
-                                &i.label,
-                                theme::mono(12.5),
-                                theme::TEXT,
-                                rect.width() * 0.65,
-                            );
-                            let w = label.size().x;
-                            ui.painter().galley(
-                                pos2(rect.left() + 8.0, mid - label.size().y / 2.0),
-                                label,
-                                theme::TEXT,
-                            );
-                            let detail = widgets::fit(
-                                ui,
-                                &i.detail,
-                                theme::mono(11.0),
-                                theme::FAINT,
-                                rect.width() - w - 28.0,
-                            );
-                            ui.painter().galley(
-                                pos2(
-                                    rect.right() - 8.0 - detail.size().x,
-                                    mid - detail.size().y / 2.0,
-                                ),
-                                detail,
-                                theme::FAINT,
-                            );
-                            if r.clicked() {
-                                picked = Some(n);
-                            }
-                        }
-                    });
-            },
-        );
+        let at = out.cursor + vec2(-word_w - 28.0, 3.0);
+        let rows: Vec<(&str, &str)> = c
+            .shown
+            .iter()
+            .map(|i| (c.items[*i].label.as_str(), c.items[*i].detail.as_str()))
+            .collect();
+        let size = self.settings.font_size;
+        let picked = popup_list(ui, "completions", at, size, &rows, c.selected, 420.0);
         if let Some(n) = picked {
             c.selected = n;
             self.accept_completion();
@@ -949,18 +956,13 @@ impl App {
         }
     }
 
-    fn hovering(
-        &mut self,
-        ui: &Ui,
-        out: &editor::Out,
-        problems: &[skedit_core::lsp::Diagnostic],
-        utf8: bool,
-    ) {
+    fn hovering(&mut self, ui: &Ui, out: &editor::Out) {
         let now = ui.input(|i| i.time);
         let still = ui.input(|i| i.pointer.delta() == egui::Vec2::ZERO && !i.pointer.any_down());
         let Some((at, pos)) = out
             .hover
-            .filter(|_| self.completing.is_none() && self.dialog.is_none() && !out.scrolled)
+            .filter(|_| self.completing.is_none() && self.fixing.is_none())
+            .filter(|_| self.dialog.is_none() && !out.scrolled)
         else {
             self.hover = Hover::default();
             return;
@@ -977,10 +979,12 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
             return;
         }
-        let here: Vec<&str> = problems
+        let here: Vec<skedit_core::findings::Finding> = d
+            .path
             .iter()
-            .filter(|p| (d.offset_of(p.start, utf8)..=d.offset_of(p.end, utf8)).contains(&at))
-            .map(|p| p.message.as_str())
+            .flat_map(|p| self.checks.of(p))
+            .filter(|f| (f.at.start..=f.at.end).contains(&at))
+            .cloned()
             .collect();
         if self.hover.id.is_none() && still && d.sent == Some(d.buffer.revision) {
             // Asking once is enough, even when there is nothing to ask.
@@ -1004,8 +1008,35 @@ impl App {
                     menu_line(ui);
                 }
             }
-            for h in &here {
-                ui.add(egui::Label::new(RichText::new(*h).color(theme::RED)).wrap());
+            for (i, f) in here.iter().enumerate() {
+                if i > 0 {
+                    menu_line(ui);
+                }
+                let (first, rest) = f.message.split_once('\n').unwrap_or((&f.message, ""));
+                let color = checks::color(f.severity);
+                ui.add(egui::Label::new(RichText::new(first).color(color)).wrap());
+                if !rest.is_empty() {
+                    let rest: String = rest.lines().take(12).map(|l| format!("{l}\n")).collect();
+                    let rest = RichText::new(rest.trim_end()).color(theme::TEXT2);
+                    ui.add(egui::Label::new(rest.size(12.5)).wrap());
+                }
+                let who = match (f.code.is_empty(), f.source.is_empty()) {
+                    (true, _) => f.source.clone(),
+                    (_, true) => f.code.clone(),
+                    _ => format!("{}  {}", f.source, f.rule()),
+                };
+                if !who.is_empty() {
+                    ui.label(RichText::new(who).font(theme::mono(11.0)).color(theme::FAINT));
+                }
+                if let Some(x) = f.fixes.first() {
+                    let key = commands::key_text(ui.ctx(), commands::info(Cmd::QuickFix));
+                    let more = match f.fixes.len() {
+                        1 => String::new(),
+                        n => format!("  and {} more", n - 1),
+                    };
+                    let text = format!("{key}  {}{more}", x.title);
+                    ui.add(egui::Label::new(RichText::new(text).color(theme::OLIVE)).wrap());
+                }
             }
             if !here.is_empty() && !text.is_empty() {
                 menu_line(ui);
@@ -1055,7 +1086,9 @@ impl App {
             return;
         }
         ui.label(RichText::new("skedit").font(theme::bold(28.0)).color(theme::TEXT));
-        ui.label(RichText::new("An editor for buck2 and Bazel workspaces").color(theme::TEXT3));
+        ui.label(
+            RichText::new("An editor for buck2, Bazel and Cargo workspaces").color(theme::TEXT3),
+        );
         ui.add_space(18.0);
         for c in [Cmd::OpenFolder, Cmd::NewWorkspace, Cmd::NewFile] {
             line(ui, c, acts);
@@ -1154,6 +1187,65 @@ fn d_start(app: &App) -> u64 {
 
 pub fn editor_id() -> Id {
     Id::unique("editor")
+}
+
+/// A list under the cursor, that the arrow keys move through. Returns what was
+/// clicked.
+fn popup_list(
+    ui: &Ui,
+    name: &str,
+    mut at: Pos2,
+    font_size: f32,
+    items: &[(&str, &str)],
+    selected: usize,
+    width: f32,
+) -> Option<usize> {
+    let row_h = 24.0;
+    let rows = items.len().min(10);
+    let screen = ui.ctx().content_rect();
+    let height = rows as f32 * row_h + 8.0;
+    if at.y + height > screen.bottom() {
+        at.y -= height + 6.0 + font_size * 1.8;
+    }
+    at.x = at.x.clamp(screen.left(), (screen.right() - width).max(screen.left()));
+    let mut picked = None;
+    let frame = Frame::new()
+        .fill(theme::RAISED)
+        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .corner_radius(8)
+        .inner_margin(4);
+    let area = Area::new(Id::unique(name)).order(Order::Foreground).fixed_pos(at);
+    area.show(ui.ctx(), |ui| {
+        frame.show(ui, |ui| {
+            ui.set_width(width - 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Keep the chosen one on screen without a scroll bar to manage.
+            let first = (selected + 1).saturating_sub(rows);
+            for (n, (label, detail)) in items.iter().enumerate().skip(first).take(rows) {
+                let (rect, r) = ui.allocate_exact_size(vec2(width - 8.0, row_h), Sense::click());
+                if n == selected {
+                    ui.painter().rect_filled(rect, 5, theme::CORAL_DIM);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 5, theme::HOVER);
+                }
+                let mid = rect.center().y;
+                let label =
+                    widgets::fit(ui, label, theme::mono(12.5), theme::TEXT, rect.width() * 0.7);
+                let w = label.size().x;
+                let x = pos2(rect.left() + 8.0, mid - label.size().y / 2.0);
+                ui.painter().galley(x, label, theme::TEXT);
+                let room = rect.width() - w - 28.0;
+                let detail = widgets::fit(ui, detail, theme::mono(11.0), theme::FAINT, room);
+                let size = detail.size();
+                let x = pos2(rect.right() - 8.0 - size.x, mid - size.y / 2.0);
+                ui.painter().galley(x, detail, theme::FAINT);
+                if r.clicked() {
+                    picked = Some(n);
+                }
+            }
+        });
+    });
+    picked
 }
 
 fn tip(ctx: &Context, at: Pos2, add: impl FnOnce(&mut Ui)) {

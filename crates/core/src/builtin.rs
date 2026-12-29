@@ -3,6 +3,7 @@
 //! They are copied to the user's config folder on first run, where they can be
 //! read and changed like any other template.
 
+use crate::share::SOURCE;
 use crate::workspace::slashed;
 use crate::{dirs, export};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,11 @@ const FILES: &[(&str, &str)] = bundle![
     "proj_templates/rust/packages/top/main.rs",
     "proj_templates/rust/projects/binary/BUCK",
     "proj_templates/rust/projects/binary/src/main.rs",
+    "proj_templates/rust/projects/cargo-binary/Cargo.toml",
+    "proj_templates/rust/projects/cargo-binary/src/main.rs",
+    "proj_templates/rust/projects/cargo-library/Cargo.toml",
+    "proj_templates/rust/projects/cargo-library/src/lib.rs",
+    "proj_templates/rust/projects/cargo-test/tests/{{ident}}.rs",
     "proj_templates/rust/projects/library/BUCK",
     "proj_templates/rust/projects/library/src/lib.rs",
     "proj_templates/rust/projects/test/BUCK",
@@ -81,13 +87,13 @@ pub fn install(kind: &str, only: Option<&str>) -> io::Result<Vec<String>> {
 }
 
 /// Says what a template looked like when we put it there.
-const MARK: &str = ".installed";
+pub const MARK: &str = ".installed";
 
 /// The Rust template from before there were marks.
 const UNMARKED: &str = "e9b061386ad0de21";
 
 /// A fingerprint of everything in a template.
-fn print_of(dir: &Path) -> u64 {
+pub fn print_of(dir: &Path) -> u64 {
     fn go(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -96,7 +102,7 @@ fn print_of(dir: &Path) -> u64 {
     }
     let mut files = Vec::new();
     go(dir, &mut files);
-    files.retain(|f| *f != dir.join(MARK));
+    files.retain(|f| *f != dir.join(MARK) && *f != dir.join(SOURCE));
     files.sort();
     let bytes = files.iter().flat_map(|f| {
         let mut b = slashed(f.strip_prefix(dir).unwrap_or(f)).into_bytes();
@@ -105,6 +111,11 @@ fn print_of(dir: &Path) -> u64 {
         b
     });
     export::hash(bytes)
+}
+
+/// Whether a template is still the way it came with skedit.
+pub fn is_untouched(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(MARK)).is_ok_and(|m| m.trim() == format!("{:016x}", print_of(dir)))
 }
 
 /// Brings installed templates up to date with this version of skedit. Ones that

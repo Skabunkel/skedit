@@ -31,7 +31,8 @@ cargo install --path crates/skedit    # the editor: skedit
 cargo install --path crates/cli       # the command line: ske
 ```
 
-You need [Buck2](https://buck2.build/docs/getting_started/install/) to build things. For completion and errors, also
+You need [Buck2](https://buck2.build/docs/getting_started/install/) to build things, or only Cargo if it is
+[all Rust](#rust-without-buck2). For completion and errors, also
 `clangd` for C and C++ and `rust-analyzer` for Rust. To debug: `gdb` 14 or newer, or `lldb-dap`.
 
 ```bash
@@ -67,6 +68,35 @@ Those are small, and you can write and share them.
 
 `skedit file.rs:12` opens a file at a line and gives your terminal back. A window that has the folder open already
 takes it. For git: `git config --global core.editor "skedit --wait"`.
+
+### Rust without buck2
+
+Open any folder with a `Cargo.toml`. Building, running, tests, debugging, CPU and memory, crates and clippy all work, with
+nothing installed but Rust and a debugger. Every program, library, test, example and benchmark is a target of its own.
+Where there is a buck2 or Bazel workspace as well, that one is used if you have the program for it, and Cargo if not.
+
+```bash
+ske new hello --engine cargo
+```
+
+### Mistakes, and fixing them
+
+clippy looks at your code when you save, through buck2 or Cargo. So do shellcheck and ruff, if you have them.
+
+| | |
+|---|---|
+| `Alt+Enter` | Fix what is at the cursor, fix all of it in the file, or ignore it |
+| `F8`, `Shift+F8` | Next and previous problem |
+| `Ctrl+Shift+M` | List everything |
+
+`ske check` does the same in a terminal, and `ske check --fix` does all fixes that are safe. `check_on_save` in the
+settings turns it off.
+
+### Languages from others
+
+Click the language in the status bar, or Edit > Languages, to look for one on GitHub. Your own go in a repository called
+`skedit`, and on another computer `ske profile use github:you` gets all of them. You see which programs something wants
+to run before it is added. More in [Templates](docs/templates.md#sharing).
 
 ### Terminal
 

@@ -14,12 +14,14 @@ mod syntax;
 
 use args::Args;
 use skedit_core::build::{self, Verb};
+use skedit_core::engine::Engine;
 use skedit_core::info;
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change};
-use skedit_core::template::{self, Kind, Template, Templates, Updated};
+use skedit_core::share::{self, Fetched, Profile, Updated};
+use skedit_core::template::{Kind, Origin, Template, Templates};
 use skedit_core::workspace::{Label, Source, Target, Workspace};
-use skedit_core::{builtin, dirs, engine};
+use skedit_core::{builtin, check, dirs, findings};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -29,10 +31,10 @@ use std::sync::atomic::AtomicBool;
 use std::{env, fs};
 
 const HELP: &str = "\
-ske - manage buck2 and bazel projects
+ske - manage buck2, Bazel and Cargo projects
 
   ske new <folder> [-t rust:binary]            Create a workspace with a first project
-      [-p apps/<name>] [--empty]
+      [-p apps/<name>] [--empty] [--engine buck2|cargo]
   ske tree [project]                           Show projects, their files and dependencies
 
   ske project new <folder> -t <template>       Create a project, or add a target to one
@@ -61,10 +63,19 @@ ske - manage buck2 and bazel projects
 
   ske build|test|run [project]... [-- args]
   ske fmt [path]... [--check]                  Format build files
+  ske check [project | file]... [--fix]        Run clippy and its like. --fix does what
+                                               they are sure about
 
   ske template ls | show <name> | check <folder>
-  ske template add <folder | git url | github:user/repo>[@ref]
+  ske template find <words | @someone>         Look on GitHub for languages people share
+  ske template add <folder | git url | github:user/repo[/folder]>[@ref] [--yes]
   ske template update [name]... [--yes] | rm <name> | restore [name]
+  ske template use <file> <name>               Which one decides for files like this
+
+  ske profile                                  Show what is in yours
+  ske profile new                              Make one from the languages you have
+  ske profile use github:<name> [--yes]        Get all that someone uses, or you do
+  ske profile update [--yes] | rm [--yes]
 
   ske syntax show <file>                       Every token, and which rule made it
   ske syntax test <file | folder>...           Check colours against comments like
@@ -148,10 +159,12 @@ fn run(args: Args) -> Res<ExitCode> {
         ["dep", "ls", which] => c.dep_ls(which)?,
         ["package", rest @ ..] => c.package(rest)?,
         ["fmt", paths @ ..] => return c.fmt(paths),
+        ["check", which @ ..] => return c.check(which),
         ["build", which @ ..] => return c.build(Verb::Build, which),
         ["test", which @ ..] => return c.build(Verb::Test, which),
         ["run", which @ ..] => return c.build(Verb::Run, which),
-        ["template", rest @ ..] => c.template(rest)?,
+        ["template" | "language", rest @ ..] => c.template(rest)?,
+        ["profile", rest @ ..] => c.profile(rest)?,
         ["syntax", rest @ ..] => c.syntax(rest)?,
         _ => return Err(format!("do not know how to \"{}\". See ske --help", words.join(" "))),
     }
@@ -193,14 +206,18 @@ impl Ctx {
         let folder =
             self.args.get("--project").map_or_else(|| ops::first_project(&root), String::from);
         let first = (!self.args.has("--empty")).then_some((folder.as_str(), spec));
+        let engine = match self.args.get("--engine") {
+            Some(e) => Engine::from_name(e).ok_or(format!("\"{e}\" is not buck2 or cargo"))?,
+            None => ops::usual_engine(),
+        };
         if let Some((_, spec)) = first {
-            self.templates.project(spec, engine::Engine::Buck2)?;
+            self.templates.project(spec, engine)?;
         }
         if self.args.has("--dry-run") {
-            say!("would: create a workspace in {}", root.display());
+            say!("would: create a workspace for {} in {}", engine.name(), root.display());
             return Ok(());
         }
-        let (_, plan) = ops::new_workspace(&root, self.templates.clone(), first)?;
+        let (_, plan) = ops::new_workspace(&root, engine, self.templates.clone(), first)?;
         plan.notes.iter().for_each(|n| say!("{n}"));
         Ok(())
     }
@@ -371,6 +388,73 @@ impl Ctx {
         Ok(ExitCode::SUCCESS)
     }
 
+    fn check(&self, which: &[&str]) -> Res<ExitCode> {
+        let ws = Workspace::open(&self.cwd, self.templates.clone());
+        let mut checks: Vec<check::Check> = Vec::new();
+        let mut only: Vec<PathBuf> = Vec::new();
+        for w in which {
+            let path = self.path(w);
+            let new = if path.is_file() {
+                let new = check::for_file(&ws, &path);
+                if new.is_empty() {
+                    return Err(format!("no template says how to check {w}"));
+                }
+                only.push(path);
+                new
+            } else {
+                let (p, _) = ws.find(w, &self.cwd)?;
+                only.push(ws.root.join(&p.dir));
+                check::for_project(&ws, Some(p))
+            };
+            checks.extend(new);
+        }
+        if which.is_empty() {
+            if !ws.has_projects() {
+                return Err("not in a workspace. Name the files to check".into());
+            }
+            checks = check::for_project(&ws, None);
+        }
+        let mut found: Vec<findings::Finding> = Vec::new();
+        let mut trouble: Vec<String> = Vec::new();
+        for c in &checks {
+            match c.run(&AtomicBool::new(false)) {
+                Ok(new) => found.extend(new),
+                Err(e) => {
+                    let e = format!("{}: {e}", c.checker.name);
+                    if !trouble.contains(&e) {
+                        trouble.push(e);
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| (&a.path, a.at.start).cmp(&(&b.path, b.at.start)));
+        found.dedup();
+        // Checking a project checks what it needs as well.
+        found.retain(|f| only.is_empty() || only.iter().any(|o| f.path.starts_with(o)));
+        if self.args.has("--fix") {
+            let mut files: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
+            for f in found.iter().filter(|f| f.fixes.iter().any(|x| x.safe)) {
+                files.entry(f.path.clone()).or_default().push(f);
+            }
+            for (path, all) in &files {
+                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+                let (new, n) = findings::apply(&text, findings::sure(all.iter().copied()));
+                let n = if n == 1 { "1 fix".into() } else { format!("{n} fixes") };
+                if self.args.has("--dry-run") {
+                    say!("would: {n} in {}", ws.relative(path));
+                } else {
+                    ops::write_atomic(path, new.as_bytes()).map_err(|e| e.to_string())?;
+                    say!("{n} in {}", ws.relative(path));
+                }
+            }
+            found.retain(|f| !f.fixes.iter().any(|x| x.safe));
+        }
+        found.iter().for_each(|f| say!("{}", findings::show(f, &ws.root)));
+        trouble.iter().for_each(|t| eprintln!("ske: {t}"));
+        let bad = found.iter().any(|f| f.severity == findings::Severity::Error);
+        Ok(if bad || !trouble.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    }
+
     fn build(&self, verb: Verb, which: &[&str]) -> Res<ExitCode> {
         let ws = self.workspace()?;
         let mut labels = which.iter().map(|w| self.label(&ws, w)).collect::<Res<Vec<_>>>()?;
@@ -400,7 +484,8 @@ impl Ctx {
         };
         let only = self.args.get("--template").map(|t| {
             let t = self.templates.get(t).ok_or(format!("no template called \"{t}\""))?;
-            t.packages.clone().ok_or(format!("{} has no packages to offer", t.name))
+            // The workspace decides which, where a template has several.
+            t.packages(ws.engine).cloned().ok_or(format!("{} has no packages to offer", t.name))
         });
         let from = match (&to, only) {
             (Some(l), _) => {
@@ -556,13 +641,38 @@ impl Ctx {
                     n => return Err(format!("{n} problems")),
                 }
             }
-            ["add", source] => {
-                let added = template::add(source)?;
-                say!("Installed in {}", dirs::shorten(&added.dir));
-                show(&added.template);
+            ["find", text @ ..] if !text.is_empty() => {
+                let text = text.join(" ");
+                let hits = share::find(&text)?;
+                if hits.is_empty() {
+                    say!("Nobody shares anything like \"{text}\" yet");
+                    return Ok(());
+                }
+                let width = hits.iter().map(|h| h.source.len()).max().unwrap_or(0).min(50);
+                for h in &hits {
+                    let stars = if h.stars > 0 { format!("  * {}", h.stars) } else { "".into() };
+                    say!("{:<width$}  {}{stars}", h.source, h.about);
+                }
+                say!("\nTo use one: ske template add {}", hits[0].source);
+            }
+            ["add", source] => self.add(share::fetch(source)?)?,
+            ["use", file, name] => {
+                let path = self.path(file);
+                let mut all = (*self.templates).clone();
+                let know: Vec<String> =
+                    all.languages(&path).iter().map(|(t, _)| t.name.clone()).collect();
+                if !know.iter().any(|k| k == name) {
+                    return Err(match know.len() {
+                        0 => format!("no template knows {file}"),
+                        _ => format!("these know {file}: {}", know.join(", ")),
+                    });
+                }
+                all.choose(&path, name).map_err(|e| e.to_string())?;
+                let like = all.like(&path).unwrap_or_default();
+                say!("{name} decides how {like} files work from now on");
             }
             ["update", names @ ..] => {
-                let from_git = |t: &&Template| t.dir.join(".git").exists();
+                let from_git = |t: &&Template| t.origin == Origin::Shared;
                 let which: Vec<&Template> = match names {
                     [] => self.templates.all.iter().filter(from_git).collect(),
                     names => names.iter().map(|n| get(n)).collect::<Res<_>>()?,
@@ -571,19 +681,7 @@ impl Ctx {
                     say!("No templates came from git, nothing to update");
                 }
                 for t in which {
-                    let mut done = template::update(t, None)?;
-                    if let Updated::Asks { commands, version } = &done {
-                        say!("The new version of {} runs programs this one does not:", t.name);
-                        commands.iter().for_each(|c| say!("    {c}"));
-                        if !self.args.has("--yes") && !sure("Update it?")? {
-                            say!("{}: left as it was", t.name);
-                            continue;
-                        }
-                        done = template::update(t, Some(version))?;
-                    }
-                    if let Updated::Done(what) = done {
-                        say!("{what}");
-                    }
+                    self.update(&t.name, |agreed| share::update(t, agreed))?;
                 }
             }
             ["rm", name] => {
@@ -606,6 +704,110 @@ impl Ctx {
         }
         Ok(())
     }
+
+    /// Installs a template, after a look at what it would run.
+    fn add(&self, new: Fetched) -> Res {
+        show(&new.template);
+        let harmless = !new.is_remote || new.template.commands().is_empty();
+        if !harmless && !self.args.has("--yes") && !sure("Add it?")? {
+            say!("{}: not added", new.template.name);
+            return Ok(());
+        }
+        let t = new.install()?;
+        say!("Installed in {}", dirs::shorten(&t.dir));
+        Ok(())
+    }
+
+    fn update(&self, name: &str, go: impl Fn(Option<&str>) -> Res<Updated>) -> Res {
+        let mut done = go(None)?;
+        if let Updated::Asks { commands, version } = &done {
+            say!("The new version of {name} runs programs this one does not:");
+            commands.iter().for_each(|c| say!("    {}", share::clean(c)));
+            if !self.args.has("--yes") && !sure("Update it?")? {
+                say!("{name}: left as it was");
+                return Ok(());
+            }
+            done = go(Some(version))?;
+        }
+        match done {
+            Updated::Done(what) => say!("{what}"),
+            Updated::Asks { .. } => say!("{name}: it changed again just now. Try once more"),
+        }
+        Ok(())
+    }
+
+    fn profile(&self, words: &[&str]) -> Res {
+        let mine = || {
+            Profile::mine().unwrap_or_else(|| {
+                Err("you have no profile here. See: ske profile new, ske profile use".into())
+            })
+        };
+        match words {
+            [] | ["show"] => {
+                let p = mine()?;
+                say!("{}", dirs::shorten(&p.dir));
+                if let Some(s) = share::source_of(&p.dir) {
+                    say!("from {s}");
+                }
+                let missing = p.missing(&self.templates);
+                for l in &p.languages {
+                    let gone =
+                        if missing.contains(l) { "  (not here: ske template add)" } else { "" };
+                    say!("  {l}{gone}");
+                }
+                if let Some(why) = p.only_here() {
+                    say!("{why}");
+                }
+            }
+            ["new"] => {
+                let p = share::new_profile(&self.templates)?;
+                say!("Your profile is in {}", dirs::shorten(&p.dir));
+                p.languages.iter().for_each(|l| say!("  {l}"));
+                say!("\nMake an empty repository called skedit on https://github.com/new, then:\n");
+                say!("{}", share::how_to_publish(&p.dir).trim_end());
+            }
+            ["use", source] => {
+                let plan = share::fetch_profile(source)?;
+                plan.templates().for_each(show);
+                plan.trouble.iter().for_each(|t| say!("Could not get: {t}"));
+                let harmless = plan.templates().all(|t| t.commands().is_empty());
+                if !harmless && !self.args.has("--yes") && !sure("Use this profile?")? {
+                    say!("Nothing was changed");
+                    return Ok(());
+                }
+                let n = plan.templates().count();
+                let said = plan.install()?;
+                said.iter().for_each(|s| say!("{s}"));
+                say!("Your profile is in {}, with {n} languages", dirs::shorten(&dirs::profile()));
+            }
+            ["update"] => {
+                let p = mine()?;
+                self.update("profile", |agreed| p.update(agreed))?;
+                for source in mine()?.missing(&self.templates) {
+                    say!("\nNew in your profile: {source}");
+                    match share::fetch(&source).and_then(|f| self.add(f)) {
+                        Ok(()) => {}
+                        Err(e) => say!("{e}"),
+                    }
+                }
+            }
+            ["rm"] => {
+                let p = mine()?;
+                if let Some(why) = p.only_here()
+                    && !self.args.has("--yes")
+                {
+                    say!("{why}");
+                    if !sure("Remove it anyway?")? {
+                        return Ok(());
+                    }
+                }
+                fs::remove_dir_all(&p.dir).map_err(|e| format!("{}: {e}", p.dir.display()))?;
+                say!("Removed {}", dirs::shorten(&p.dir));
+            }
+            _ => return Err("see ske --help for what profiles can do".into()),
+        }
+        Ok(())
+    }
 }
 
 /// Asks on the terminal. Without one, nobody can say yes.
@@ -621,7 +823,8 @@ fn sure(question: &str) -> Res<bool> {
 }
 
 fn show(t: &Template) {
-    say!("{t}\n  {}", dirs::shorten(&t.dir));
+    say!("{}", share::clean(&t.to_string()));
+    say!("  {}", dirs::shorten(&t.dir));
     for c in &t.categories {
         say!("  files     {:<14} {} in {}/", c.name, c.exts.join(" "), c.dir);
     }
@@ -632,8 +835,11 @@ fn show(t: &Template) {
     for p in &t.projects {
         say!("  project   {:<14} {}", p.name, p.label);
     }
-    if let Some(p) = &t.packages {
+    for p in &t.packages {
         say!("  packages  {:<14} {} in {}/", p.name, p.label, p.dir);
+    }
+    for c in &t.checkers {
+        say!("  checker   {:<14} {}", c.name, c.language);
     }
     for l in &t.languages {
         say!("  language  {:<14} {}", l.name, l.exts.join(" "));
@@ -641,7 +847,7 @@ fn show(t: &Template) {
     let commands = t.commands();
     if !commands.is_empty() {
         say!("  The editor will run these programs:");
-        commands.iter().for_each(|c| say!("    {c}"));
+        commands.iter().for_each(|c| say!("    {}", share::clean(c)));
     }
     t.warnings.iter().for_each(|w| say!("  warning: {w}"));
 }

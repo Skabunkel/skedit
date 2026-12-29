@@ -68,3 +68,24 @@ language(
     exts = ["sh", "bash", "zsh", "fish"],
     syntax = "shell.syntax.star",
 )
+
+checker(
+    name = "shellcheck",
+    language = "Shell",
+    exts = ["sh", "bash"],
+    command = ["shellcheck", "--format=gcc", "{{file}}"],
+    format = "lines",
+    match = "<file>:<line>:<column>: <severity>: <message> [<code>]",
+    link = "https://www.shellcheck.net/wiki/{{code}}",
+    ignore = {"text": "# shellcheck disable={{code}}", "place": "above"},
+    install = "your package manager, or https://www.shellcheck.net",
+)
+
+checker(
+    name = "ruff",
+    language = "Python",
+    command = ["ruff", "check", "--output-format=sarif", "{{file}}"],
+    format = "sarif",
+    ignore = {"text": "# noqa: {{code}}", "place": "end"},
+    install = "pip install ruff",
+)

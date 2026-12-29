@@ -1,11 +1,13 @@
 //! The editor's state, and what every command does to it.
 
+use crate::checks::{Checks, Fixing};
 use crate::commands::Cmd;
 use crate::debug::{How, Running};
 use crate::dialogs::Dialog;
 use crate::doc::{self, Doc};
 use crate::graph::GraphView;
 use crate::lang::Servers;
+use crate::languages::Languages;
 use crate::launch::{self, Mailbox, Want};
 use crate::palette::{Palette, Spot};
 use crate::panel::{Panel, Slot};
@@ -16,10 +18,11 @@ use eframe::egui::{Context, Pos2, UserAttentionType, ViewportCommand};
 use skedit_core::buffer::Search;
 use skedit_core::build::{self, Job, Output, Verb};
 use skedit_core::dap::Step;
+use skedit_core::engine::Engine;
 use skedit_core::lsp::{Completion, Event};
 use skedit_core::ops::{self, Plan};
 use skedit_core::packages::{self, Change};
-use skedit_core::template::{Packages, SETTINGS_EXAMPLE, Settings, Templates};
+use skedit_core::template::{Kind, Packages, SETTINGS_EXAMPLE, Settings, Templates};
 use skedit_core::workspace::{Label, Target, Workspace, main_target};
 use skedit_core::{dirs, recent};
 use std::collections::HashMap;
@@ -99,6 +102,12 @@ pub enum Act {
     Restart(u64),
     /// Opens what a word in a terminal is about. The folder is where it was said.
     Follow(String, Option<PathBuf>),
+    /// Looks on GitHub for a language.
+    FindLanguage(String),
+    /// Picks the template that decides about files like this one.
+    Choose(PathBuf, String),
+    /// Goes to something that was found in a file, by where it starts.
+    Problem(PathBuf, u64),
 }
 
 #[derive(Default)]
@@ -188,6 +197,10 @@ pub struct App {
     pub palette: Option<Palette>,
     pub find: Find,
     pub servers: Servers,
+    pub checks: Checks,
+    pub fixing: Option<Fixing>,
+    /// The file that was last checked for being looked at.
+    pub looked_at: Option<PathBuf>,
     pub completing: Option<Completing>,
     pub hover: Hover,
     /// A go to definition we are waiting for.
@@ -257,6 +270,9 @@ impl App {
             palette: None,
             find: Find::default(),
             servers: Servers::default(),
+            checks: Checks::default(),
+            fixing: None,
+            looked_at: None,
             completing: None,
             hover: Hover::default(),
             jumping: None,
@@ -412,6 +428,8 @@ impl App {
 
     pub fn close_folder(&mut self) {
         self.servers.stop_all();
+        self.checks.clear();
+        self.looked_at = None;
         self.docs.retain(|d| d.buffer.is_dirty());
         self.active = 0;
         self.ws = None;
@@ -431,8 +449,7 @@ impl App {
         if first {
             self.opened(&ws);
         }
-        self.watched =
-            ws.projects.iter().map(|p| (p.build_file.clone(), doc::stamp(&p.build_file))).collect();
+        self.watched = ws.watched().into_iter().map(|p| (p.clone(), doc::stamp(&p))).collect();
         if self.selected.as_ref().is_some_and(|l| ws.target(l).is_none()) {
             self.selected = None;
         }
@@ -600,6 +617,9 @@ impl App {
 
     pub fn after_save(&mut self, path: &Path) {
         self.servers.saved(path);
+        if self.settings.check_on_save {
+            self.check_file(path);
+        }
         if path == dirs::settings_file() {
             self.settings = Settings::load();
             let mut problems = theme::apply(&self.ctx, &self.settings);
@@ -633,6 +653,8 @@ impl App {
             }
         }
         if ws.is_build_file(path) {
+            // Some servers read these too.
+            self.servers.files_changed(&[path.to_path_buf()]);
             self.rescan();
         } else {
             self.index();
@@ -665,8 +687,10 @@ impl App {
         if i >= self.docs.len() {
             return;
         }
-        if let Some(p) = self.docs.remove(i).path {
-            self.servers.closed(&p);
+        let d = self.docs.remove(i);
+        self.checks.closed(&d);
+        if let Some(p) = &d.path {
+            self.servers.closed(p);
         }
         if self.active > i || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
@@ -800,10 +824,10 @@ impl App {
         }
         let ws = self.ws.as_ref().ok_or("Open a workspace first")?;
         if !ws.buildable {
-            let what = if ws.engine == skedit_core::engine::Engine::Buck2 {
-                ".buckconfig"
-            } else {
-                "MODULE.bazel"
+            let what = match ws.engine {
+                Engine::Buck2 => ".buckconfig",
+                Engine::Bazel => "MODULE.bazel",
+                Engine::Cargo => "Cargo.toml",
             };
             return Err(format!("This folder has no {what}, so it cannot be built"));
         }
@@ -912,7 +936,7 @@ impl App {
         while let Ok(o) = job.output.try_recv() {
             match o {
                 Output::Line(l) => {
-                    if let Some(t) = build::failed_target(&l) {
+                    if let Some(t) = build::failed_target(self.ws.as_ref(), &l) {
                         self.built.insert(t, Built::Failed);
                     }
                     let at = self.ws.as_ref().and_then(|ws| build::location(ws, &l));
@@ -967,6 +991,7 @@ impl App {
         self.poll_fetch();
         self.poll_terminals();
         self.poll_debugger();
+        self.poll_checks();
         if self.servers.learned() {
             self.rescan();
         }
@@ -1168,7 +1193,8 @@ impl App {
         }
         let old = d.buffer.text(0..d.buffer.len());
         let Some(path) = d.path.clone() else { return };
-        let is_build = self.ws.as_ref().is_some_and(|ws| ws.is_build_file(&path));
+        let of = |ws: &Workspace| ws.engine != Engine::Cargo && ws.is_build_file(&path);
+        let is_build = self.ws.as_ref().is_some_and(of);
         let starlark = d.language.as_ref().is_some_and(|l| l.name == "Starlark");
         let new = if is_build || starlark {
             skedit_core::starlark::format(&old).map_err(|e| format!("{}:{e}", d.name))
@@ -1364,6 +1390,18 @@ impl App {
                     self.focus_editor = true;
                 }
             }
+            Act::FindLanguage(what) => {
+                let l = Languages::looking_for(&what, &self.ctx);
+                self.dialog = Some(Dialog::Languages(Box::new(l)));
+            }
+            Act::Choose(path, name) => {
+                let mut t = (*self.templates).clone();
+                if let Err(e) = t.choose(&path, &name) {
+                    self.fail(format!("Could not remember that: {e}"));
+                }
+                self.reload_templates();
+            }
+            Act::Problem(path, at) => self.go_to_problem(&path, at),
             Act::ReplaceOne => self.replace_one(),
             Act::ReplaceAll => self.replace_everywhere(),
             Act::Search(back) => self.search(back),
@@ -1405,7 +1443,7 @@ impl App {
             }
             Cmd::FormatDocument => self.format_doc(self.active),
             Cmd::RecentWorkspaces => self.dialog = Some(Dialog::recent(self)),
-            Cmd::AddTemplate => self.dialog = Some(Dialog::add_template()),
+            Cmd::Languages => self.dialog = Some(Dialog::Languages(Box::default())),
             Cmd::Settings => {
                 let path = dirs::settings_file();
                 if !path.exists() {
@@ -1473,6 +1511,14 @@ impl App {
                 self.act(Act::Tab((self.active + step) % n));
             }
             Cmd::NextTab | Cmd::PrevTab => {}
+            Cmd::QuickFix => self.quick_fix(),
+            Cmd::NextProblem => self.next_problem(false),
+            Cmd::PrevProblem => self.next_problem(true),
+            Cmd::CheckAll => self.check_all(),
+            Cmd::ShowProblems => match self.panel.open && self.panel.slot == Slot::Problems {
+                true => self.panel.open = false,
+                false => self.panel.show(Slot::Problems),
+            },
             Cmd::Complete => self.ask_completions(),
             Cmd::AddFile => self.about_target(Dialog::include),
             Cmd::AddDependency => self.about_target(|_, l| Dialog::add_dep(l)),
@@ -1577,6 +1623,14 @@ impl App {
     /// The program that Run and Debug are about.
     pub fn program_to_run(&self) -> Option<Label> {
         // In a library that nothing around it runs, it is about the last one.
+        // The point of having a debugger is often a test that fails.
+        let test = |l: &Label| {
+            let cargo = self.ws.as_ref().is_some_and(|ws| ws.engine == Engine::Cargo);
+            cargo && self.target(l).is_some_and(|t| t.kind == Kind::Test)
+        };
+        if let Some(l) = self.current_target().filter(test) {
+            return Some(l);
+        }
         let last = || self.running.last.clone().filter(|l| self.target(l).is_some());
         self.fitting(Verb::Run).or_else(last)
     }
@@ -1590,10 +1644,11 @@ impl App {
     }
 
     fn fitting(&self, verb: Verb) -> Option<Label> {
-        use skedit_core::template::Kind;
         let ws = self.ws.as_ref()?;
         let want = match verb {
             Verb::Build => None,
+            // With Cargo, tests are in the code of everything.
+            Verb::Test if ws.engine == Engine::Cargo => None,
             Verb::Test => Some(Kind::Test),
             Verb::Run => Some(Kind::Binary),
         };

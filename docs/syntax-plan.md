@@ -1,8 +1,14 @@
 # Plan: a syntax service for any language
 
-Status, 29 December 2026: steps 0 and 1 are built, and most of step 5. How to write a
-syntax file is in [syntax.md](syntax.md). The rest is still a proposal. See
+Status, 29 December 2026: steps 0 to 3 are built, and most of step 5. How to write a
+syntax file is in [syntax.md](syntax.md); sharing and checkers are in
+[templates.md](templates.md). The rest is still a proposal. See
 [In what order](#in-what-order).
+
+Two things came out differently than written below. skedit does not ask GitHub on its own
+when nobody knows a file: that would tell GitHub what you open. It is one click, on
+"Plain text" in the status bar. And the commands are `ske template find` and
+`ske template add`, next to what was there, with `ske language` as another name for them.
 
 ## In short
 
@@ -455,8 +461,8 @@ Each step is useful by itself. Sizes compare them with each other: S, M, L.
 |---|---|---|---|
 | 0, built | **Close the update hole.** Ask when the programs of a template change. | S | An update with a new program does not run it before you said yes |
 | 1, built | **Syntax files.** Pattern engine, `token`, `region`, `words`, `brackets`, stop early after edits, live reload, `ske syntax show` and `test`. Move the bundled languages over. | L | Rust, C and Markdown look the same or better, the speed test passes, and random files cannot crash or hang it |
-| 2 | **Sharing.** Topic search, pinning, who wins, profiles, Languages in the editor. | M | A language gets from one computer to another with one command |
-| 3 | **Findings.** The type, `checker`, clippy through buck2, fixes on `Alt+Enter`, Problems tab. | M | Saving a file shows clippy's marks, and `Alt+Enter` turns `len() == 0` into `is_empty()` |
+| 2, built | **Sharing.** Topic search, pinning, who wins, profiles, Languages in the editor. | M | A language gets from one computer to another with one command |
+| 3, built | **Findings.** The type, `checker`, clippy through buck2, fixes on `Alt+Enter`, Problems tab. | M | Saving a file shows clippy's marks, and `Alt+Enter` turns `len() == 0` into `is_empty()` |
 | 4 | **More from servers.** Colours by meaning, their fixes, references, rename, outline, inlay hints, sending only changes. | M | A mutable variable looks different in Rust, and rename works across files |
 | 5, mostly built | **Names.** `define`, the index, outline and go to definition without a server, better completion. | L | All of that works in a language with only a syntax file |
 | 6 | **Links.** `link`, joined with the build graph, "Add dependency", unused dependencies. | M | Including a header from a target you do not depend on offers to add it, in C, with or without clangd |

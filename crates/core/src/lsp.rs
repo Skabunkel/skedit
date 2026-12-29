@@ -3,6 +3,7 @@
 //! Requests go out, answers come back later as [`Event`]s. Nothing here blocks,
 //! except [`Client::start`] for as long as it takes to spawn a process.
 
+pub use crate::findings::Severity;
 use crate::json::{Json, NULL, obj};
 use crate::wire::{self, frame};
 use std::collections::HashMap;
@@ -19,19 +20,15 @@ pub struct Pos {
     pub col: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
-    Error,
-    Warning,
-    Hint,
-}
-
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub start: Pos,
     pub end: Pos,
     pub severity: Severity,
     pub message: String,
+    pub source: String,
+    pub code: String,
+    pub link: String,
 }
 
 #[derive(Clone, Debug)]
@@ -194,7 +191,7 @@ impl Client {
                         "textDocument",
                         obj([
                             ("synchronization", obj([("didSave", true.into())])),
-                            ("publishDiagnostics", obj([])),
+                            ("publishDiagnostics", obj([("codeDescriptionSupport", true.into())])),
                             ("hover", obj([("contentFormat", markup())])),
                             ("definition", plain()),
                             (
@@ -356,6 +353,12 @@ fn handle(s: &Shared, msg: &Json) -> Vec<Event> {
                     _ => Severity::Error,
                 },
                 message: d.get("message").str().unwrap_or_default().to_string(),
+                source: d.get("source").str().unwrap_or_default().to_string(),
+                code: match d.get("code") {
+                    Json::Num(n) => n.to_string(),
+                    c => c.str().unwrap_or_default().to_string(),
+                },
+                link: d.path("codeDescription/href").str().unwrap_or_default().to_string(),
             };
             vec![Event::Diagnostics(
                 path,

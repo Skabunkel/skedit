@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod checks;
 mod commands;
 mod debug;
 mod dialogs;
@@ -11,6 +12,7 @@ mod graph;
 mod icons;
 mod keys;
 mod lang;
+mod languages;
 mod launch;
 mod output;
 mod palette;
@@ -32,7 +34,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const HELP: &str = "\
-skedit, an editor for buck2 and Bazel workspaces
+skedit, an editor for buck2, Bazel and Cargo workspaces
 
 Usage: skedit [options] [folder or file]...
 

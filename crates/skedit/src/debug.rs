@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, Key, Layout, Margin, Rect, Response, RichText, ScrollArea,
     Sense, Stroke, TextEdit, Ui, ViewportCommand, pos2, vec2,
 };
-use skedit_core::build::Job;
+use skedit_core::build::{self, Job};
 use skedit_core::dap::{Breakpoint, Breakpoints, Launch, Session, State, Step, Variable};
 use skedit_core::export;
 use skedit_core::heap::Heap;
@@ -137,7 +137,8 @@ impl App {
             Err(e) => return self.fail(e),
         };
         let env = heap.as_ref().map(Heap::env).unwrap_or_default();
-        let spec = Spec { program: Some(command), dir: Some(root.clone()), env };
+        let dir = Some(build::starts_in(ws, &l));
+        let spec = Spec { program: Some(command), dir, env };
         let watch = how == How::Memory;
         let Some(t) = self.start_terminal(spec, Some(l.name.clone())) else { return };
         t.origin = Some((how, l.clone()));
@@ -157,6 +158,7 @@ impl App {
             .and_then(|(_, t)| ws.template(t)?.languages.first())
             .map(|k| k.stop_in.clone())
             .unwrap_or_default();
+        let dir = build::starts_in(ws, &l);
         let names: Vec<String> = left.iter().map(|a| a[0].clone()).collect();
         let mut terminal = self.running.debug.take().and_then(|d| d.terminal);
         let mut tty = None;
@@ -176,7 +178,7 @@ impl App {
                 adapter,
                 program: command[0].clone(),
                 args: command[1..].to_vec(),
-                dir: root.clone(),
+                dir: dir.clone(),
                 env: vec![],
                 breakpoints: self.running.breakpoints.clone(),
                 functions: stop_in.clone(),
