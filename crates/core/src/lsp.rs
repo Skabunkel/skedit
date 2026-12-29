@@ -462,8 +462,13 @@ mod tests {
 
     #[test]
     fn uris_round_trip() {
-        let p = Path::new("/tmp/a b/å#1.rs");
-        assert_eq!(uri(p), "file:///tmp/a%20b/%C3%A5%231.rs");
+        let (p, there) = if cfg!(windows) {
+            (r"C:\tmp\a b\å#1.rs", "file:///C:/tmp/a%20b/%C3%A5%231.rs")
+        } else {
+            ("/tmp/a b/å#1.rs", "file:///tmp/a%20b/%C3%A5%231.rs")
+        };
+        let p = Path::new(p);
+        assert_eq!(uri(p), there);
         assert_eq!(path_of(&uri(p)).as_deref(), Some(p));
         assert_eq!(path_of("untitled:x"), None);
     }

@@ -358,18 +358,24 @@ mod tests {
         let cwd = dirs::real(&std::env::temp_dir()).unwrap();
         let p = |a: &str| {
             let w = Want::parse(&cwd, a.as_ref());
-            (w.path.strip_prefix(&cwd).unwrap().to_str().unwrap().to_string(), w.at)
+            (w.path.strip_prefix(&cwd).unwrap().to_path_buf(), w.at)
         };
         assert_eq!(p("no/a.rs"), ("no/a.rs".into(), None));
         assert_eq!(p("no/a.rs:12"), ("no/a.rs".into(), Some((12, 1))));
         assert_eq!(p("no/a.rs:12:5"), ("no/a.rs".into(), Some((12, 5))));
         assert_eq!(p("no/a.rs:12:5:"), ("no/a.rs".into(), Some((12, 5))));
         assert_eq!(p("no/a.rs:0"), ("no/a.rs:0".into(), None));
-        assert_eq!(p("no/a:b"), ("no/a:b".into(), None));
-        let odd = format!("skedit-odd-{}:7", std::process::id());
-        fs::write(cwd.join(&odd), "").unwrap();
-        assert_eq!(p(&odd), (odd.clone(), None), "a file with that very name");
-        fs::remove_file(cwd.join(&odd)).unwrap();
+        assert_eq!(p("no/a.rs:b"), ("no/a.rs:b".into(), None));
+        let whole = cwd.join("no/a.rs:12");
+        assert_eq!(p(whole.to_str().unwrap()), ("no/a.rs".into(), Some((12, 1))));
+        // Windows has no such names: this would write to a hidden part of another file.
+        #[cfg(not(windows))]
+        {
+            let odd = format!("skedit-odd-{}:7", std::process::id());
+            fs::write(cwd.join(&odd), "").unwrap();
+            assert_eq!(p(&odd), (odd.clone().into(), None), "a file with that very name");
+            fs::remove_file(cwd.join(&odd)).unwrap();
+        }
     }
 
     #[test]

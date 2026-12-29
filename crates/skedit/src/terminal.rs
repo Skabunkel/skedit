@@ -888,7 +888,12 @@ mod tests {
 
     #[test]
     fn marks_survive_being_cut_anywhere() {
-        let text = b"a\x1b[1mb\x1b]133;C;cmdline_url=ls%20-l\x1b\\c\x1b]133;D;2\x07\x1b]7;file://pc/tmp\x07d\x1b";
+        let dir = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+        let text = format!(
+            "a\x1b[1mb\x1b]133;C;cmdline_url=ls%20-l\x1b\\c\x1b]133;D;2\x07\x1b]7;file://pc/{}\x07d\x1b",
+            dir.trim_start_matches('/')
+        );
+        let text = text.as_bytes();
         for cut in 0..text.len() {
             let mut s = Scanner::default();
             let (mut seen, mut marks) = (Vec::new(), Vec::new());
@@ -900,7 +905,7 @@ mod tests {
             }
             assert_eq!(seen, b"a\x1b[1mbcd", "cut at {cut}");
             let start = Mark::Start(Some("ls -l".into()));
-            assert_eq!(marks, [start, Mark::End(Some(2)), Mark::Dir("/tmp".into())]);
+            assert_eq!(marks, [start, Mark::End(Some(2)), Mark::Dir(dir.into())]);
         }
     }
 
